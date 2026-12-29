@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/daydream-core", "crates/daydream-mcp", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/JoseLuizjl/DayDream"
+
+[workspace.dependencies]
+daydream-core = { path = "crates/daydream-core" }
+daydream-mcp = { path = "crates/daydream-mcp" }
+glam = { version = "0.30", features = ["serde"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+# The geometry kernels are unusable without optimization.
+[profile.dev.package.daydream-core]
+opt-level = 3
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
