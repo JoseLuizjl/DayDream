@@ -10,6 +10,11 @@ use crate::command::{self, Command, HandleMove, RigTarget};
 use crate::document::{Configuration, Document};
 use crate::error::{Error, Result};
 use crate::evaluate::Evaluator;
+use crate::groom::brush::{GroomBrush, Reach};
+use crate::groom::carry::carry;
+use crate::groom::edit::{self, Ground};
+use crate::groom::field::Field;
+use crate::groom::live::Input;
 use crate::model::Model;
 use crate::pick::{self, Hit, Ray};
 use crate::sculpt::{self, Brush, Footprint, Surface, Tool};
@@ -44,6 +49,7 @@ struct Transaction {
 enum Gesture {
     Stroke { brush: Brush, prints: Vec<Footprint>, start: Arc<Vec<Vec3>>, from: Vec3, plane: Vec3 },
     Handle { id: String, target: RigTarget, symmetric: bool },
+    Groom { group: String, brush: GroomBrush, last: Vec3, plane: Vec3, field: Box<Field> },
 }
 
 /// What changed since the previous frame a client saw.
@@ -215,7 +221,9 @@ impl Session {
 
     pub fn undo(&mut self) -> Result<Option<String>> {
         self.ensure_idle(None)?;
-        let Some(entry) = self.undo.pop() else { return Ok(None) };
+        let Some(entry) = self.undo.pop() else {
+            return Ok(None);
+        };
         let old = std::mem::replace(&mut self.doc, entry.before);
         self.refresh(&old);
         self.redo.push(HistoryEntry { label: entry.label.clone(), origin: entry.origin, before: old });
@@ -224,7 +232,9 @@ impl Session {
 
     pub fn redo(&mut self) -> Result<Option<String>> {
         self.ensure_idle(None)?;
-        let Some(entry) = self.redo.pop() else { return Ok(None) };
+        let Some(entry) = self.redo.pop() else {
+            return Ok(None);
+        };
         let old = std::mem::replace(&mut self.doc, entry.before);
         self.refresh(&old);
         self.undo.push(HistoryEntry { label: entry.label.clone(), origin: entry.origin, before: old });
@@ -241,7 +251,9 @@ impl Session {
         if !self.doc.sculpt.enabled {
             return Err(Error::Invalid("the sculpt layer is hidden; enable it before sculpting".into()));
         }
-        let Some(hit) = self.pick(ray) else { return Ok(None) };
+        let Some(hit) = self.pick(ray) else {
+            return Ok(None);
+        };
         self.begin(&format!("{:?}", brush.tool), Origin::Interface)?;
         let prints = self.footprints(&hit, &brush);
         self.gesture = Some(Gesture::Stroke {
@@ -283,7 +295,9 @@ impl Session {
         } else {
             let mut brush = *brush;
             brush.strength *= frames.clamp(0.25, 4.0);
-            let Some(hit) = self.pick(ray) else { return Ok(()) };
+            let Some(hit) = self.pick(ray) else {
+                return Ok(());
+            };
             let normals = self.eval.posed_normals(&self.model);
             let surface = self.surface(&normals);
             let prints = surface.footprints(hit.vertex, hit.position, &brush);
@@ -316,6 +330,97 @@ impl Session {
         command::move_handles(&self.model, &t.before, &mut next, &moves, *target, *symmetric)?;
         let before = std::mem::replace(&mut self.doc, next);
         self.refresh(&before);
+        Ok(())
+    }
+
+    /// Begin a groom stroke on one group. Nothing happens when there is
+    /// neither skin nor hair under the pointer.
+    pub fn begin_groom(&mut self, group: &str, brush: GroomBrush, ray: Ray) -> Result<Option<Vec3>> {
+        brush.validate()?;
+        self.doc.hair.group(group)?;
+        let direction = ray.direction.normalize_or(Vec3::NEG_Z);
+        let Some(depth) = self.hair_depth(group, ray.origin, direction, brush.radius * 1e-3)? else {
+            return Ok(None);
+        };
+        self.begin(&format!("{:?} hair", brush.tool), Origin::Interface)?;
+        let field = Field::new(&self.model, &self.eval.posed);
+        let last = ray.origin + direction * depth;
+        self.gesture = Some(Gesture::Groom { group: group.to_owned(), brush, last, plane: direction, field: Box::new(field) });
+        Ok(Some(last))
+    }
+
+    /// Distance along a ray to the skin, or else to the closest hair.
+    fn hair_depth(&self, group: &str, origin: Vec3, direction: Vec3, radius: f32) -> Result<Option<f32>> {
+        if let Some(hit) = self.pick(Ray { origin, direction }) {
+            return Ok(Some(hit.distance));
+        }
+        let g = self.doc.hair.group(group)?;
+        let line = carry(&self.model, &g.guides, g.attach, &self.eval.posed);
+        let near = line.iter().filter_map(|p| {
+            let along = (*p - origin).dot(direction);
+            ((*p - origin - direction * along).length() < radius).then_some(along)
+        });
+        Ok(near.min_by(f32::total_cmp))
+    }
+
+    pub fn move_groom(&mut self, ray: Ray, frames: f32) -> Result<()> {
+        let Some(Gesture::Groom { group, brush, last, plane, field }) = &mut self.gesture else {
+            return Err(Error::Invalid("no groom stroke is in progress".into()));
+        };
+        let direction = ray.direction.normalize_or(*plane);
+        let slope = direction.dot(*plane);
+        if slope < 1e-3 {
+            return Ok(());
+        }
+        let along = (*last - ray.origin).dot(*plane) / slope;
+        let at = ray.origin + direction * along;
+        let drag = at - *last;
+        *last = at;
+        let mut brush = *brush;
+        if !matches!(brush.tool, crate::groom::brush::GroomTool::Comb | crate::groom::brush::GroomTool::Part) {
+            brush.strength = (brush.strength * frames.clamp(0.25, 4.0)).min(1.0);
+        }
+        // Hair in front of the head and just behind its outline, but not on
+        // the far side.
+        let depth = pick::cast(&self.model, self.doc.configuration, &self.eval.posed, Ray { origin: ray.origin, direction })
+            .map_or(along + brush.radius * 1e-3, |hit| hit.distance + 0.012);
+        let reach = Reach::Beam { origin: ray.origin, direction, depth };
+        let before = self.doc.clone();
+        let k = self.doc.hair.select(group)?[0];
+        let ground = Ground { model: &self.model, posed: &self.eval.posed, field };
+        if edit::stroke(&ground, &mut self.doc.hair.groups[k], &brush, reach, drag) {
+            self.refresh(&before);
+        }
+        Ok(())
+    }
+
+    /// State for the hair motion preview, unless `known` is current.
+    pub fn hair_input(&self, known: Option<u64>) -> Option<Input> {
+        let stamp = self.revision << 24 | self.view_revision & 0xFF_FFFF;
+        (known != Some(stamp)).then(|| Input {
+            model: self.model.clone(),
+            revision: stamp,
+            groups: self.doc.hair.groups.clone(),
+            posed: self.eval.posed.clone(),
+            view: self.view.hair,
+        })
+    }
+
+    /// Make simulated guides, given on the current head, the groomed shape.
+    pub fn keep_hair(&mut self, shapes: &[(String, Vec<Vec3>)], origin: Origin) -> Result<()> {
+        self.ensure_idle(Some(origin))?;
+        let before = self.doc.clone();
+        let field = Field::new(&self.model, &self.eval.posed);
+        let ground = Ground { model: &self.model, posed: &self.eval.posed, field: &field };
+        for (id, points) in shapes {
+            if let Some(g) = self.doc.hair.groups.iter_mut().find(|g| g.id == *id) {
+                edit::keep(&ground, g, points);
+            }
+        }
+        self.refresh(&before);
+        if self.transaction.is_none() {
+            self.record("Keep hair shape".into(), origin, before);
+        }
         Ok(())
     }
 

@@ -10,24 +10,26 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::appearance::{Appearance, eye_colors, hair_styles, strand_styles};
+use crate::appearance::{Appearance, eye_colors};
 use crate::document::Document;
-use crate::error::{Error, Result};
 use crate::evaluate::vertex_normals;
 use crate::expression::{GAZE_PITCH, GAZE_YAW, PRESETS, is_gaze_shape};
-use crate::model::{Hairstyle, Model, PART_CORNEA, PART_EYE, PART_TEETH_LOWER, PART_TEETH_UPPER, PART_TONGUE};
+use crate::groom::brush::RADIUS_MM as GROOM_RADIUS_MM;
+use crate::groom::edit::MAX_WIND;
+use crate::groom::{Area, Group, Material, Physics, Shape, strands, styles::STYLES};
+use crate::model::{Model, PART_CORNEA, PART_EYE, PART_TEETH_LOWER, PART_TEETH_UPPER, PART_TONGUE};
 use crate::sculpt::RADIUS_MM;
 use crate::session::{Session, Status};
 use crate::view::View;
 
 #[derive(Default)]
-struct Bundle {
+pub(crate) struct Bundle {
     arrays: Map<String, Value>,
     body: Vec<u8>,
 }
 
 impl Bundle {
-    fn put<const N: usize>(&mut self, name: &str, kind: &str, items: impl Iterator<Item = [u8; N]>) {
+    pub(crate) fn put<const N: usize>(&mut self, name: &str, kind: &str, items: impl Iterator<Item = [u8; N]>) {
         self.body.resize(self.body.len().next_multiple_of(4), 0);
         let offset = self.body.len();
         items.for_each(|b| self.body.extend(b));
@@ -38,7 +40,7 @@ impl Bundle {
         self.put(name, "u16", list.iter().flatten().map(|v| v.to_le_bytes()));
     }
 
-    fn finish(self, meta: Value) -> Vec<u8> {
+    pub(crate) fn finish(self, meta: Value) -> Vec<u8> {
         let mut head = json!({ "meta": meta, "arrays": self.arrays }).to_string().into_bytes();
         head.resize(head.len().next_multiple_of(4), b' ');
         let mut out = Vec::with_capacity(4 + head.len() + self.body.len());
@@ -127,42 +129,40 @@ pub fn model_bundle(model: &Model) -> Vec<u8> {
     b.put("morph.position", "u16", layers.iter().flat_map(|l| l.0.iter().copied()));
     b.put("morph.normal", "u16", layers.iter().flat_map(|l| l.1.iter().copied()));
 
-    let strands: Vec<Value> = model
-        .strands
-        .iter()
-        .map(|s| {
-            let id = &s.info.id;
-            b.put(&format!("{id}.root"), "u16", s.root.iter().flatten().map(|v| v.to_le_bytes()));
-            b.put(&format!("{id}.bary"), "f32", s.bary.iter().flatten().map(|v| v.to_le_bytes()));
-            b.put(&format!("{id}.offset"), "f32", s.offset.iter().flatten().map(|v| v.to_le_bytes()));
-            b.put(&format!("{id}.width"), "f32", s.width.iter().map(|v| v.to_le_bytes()));
-            json!({ "id": id, "kind": s.info.kind, "strands": s.root.len(), "points": s.info.points })
-        })
-        .collect();
-
     b.finish(json!({
         "vertices": model.vertex_count(),
         "renderVertices": count,
         "shapes": model.expression_names,
         "morphWidth": MORPH_WIDTH,
         "morphRows": rows,
-        "strands": strands,
         "handles": model.handles.iter().map(|h| json!({ "id": h.info.id, "vertex": h.vertex })).collect::<Vec<_>>(),
     }))
 }
 
-pub fn hair_bundle(model: &Model, id: &str) -> Result<Vec<u8>> {
-    let h: &Hairstyle = model
-        .hairstyle(id)
-        .ok_or_else(|| Error::unknown("hairstyle", id, model.hairstyles.iter().map(|h| h.id.as_str())))?;
+/// Render strands of one group in the space of the template head.
+pub fn hair_bundle(model: &Model, group: &Group) -> Vec<u8> {
+    let s = strands::build(model, group);
     let mut b = Bundle::default();
-    b.put("points", "f32", h.points.iter().flat_map(|p| p.to_array()).map(f32::to_le_bytes));
-    b.put("occlusion", "u8", h.occlusion.iter().map(|o| [*o]));
-    b.put("width", "f32", h.width.iter().map(|w| w.to_le_bytes()));
-    b.put("control", "u8", h.control.iter().flatten().map(|c| [*c]));
-    b.put("weight", "u8", h.weight.iter().flatten().map(|c| [*c]));
-    b.put("controlVertex", "u16", h.control_vertex.iter().map(|v| v.to_le_bytes()));
-    Ok(b.finish(json!({ "id": h.id, "strands": h.width.len(), "points": h.points_per_strand })))
+    let floats = |p: &[Vec3]| p.iter().flat_map(|p| p.to_array()).map(f32::to_le_bytes).collect::<Vec<_>>();
+    b.put("points", "f32", floats(&s.points).into_iter());
+    b.put("light", "u8", s.light.iter().flatten().map(|c| [*c]));
+    b.put("tint", "u8", s.tint.iter().flatten().map(|c| [*c]));
+    b.put("width", "f32", s.width.iter().map(|w| w.to_le_bytes()));
+    b.put("guide", "u16", s.guide.iter().flatten().map(|g| g.to_le_bytes()));
+    b.put("blend", "f32", s.blend.iter().map(|w| w.to_le_bytes()));
+    b.put("reach", "f32", s.reach.iter().map(|w| w.to_le_bytes()));
+    b.put("root", "u16", s.root.iter().flatten().map(|v| v.to_le_bytes()));
+    b.put("bary", "f32", s.bary.iter().flatten().map(|v| v.to_le_bytes()));
+    b.put("guides", "f32", floats(&s.guides.points).into_iter());
+    b.finish(json!({
+        "id": group.id,
+        "key": group.strand_key(),
+        "attach": group.attach,
+        "strands": s.count(),
+        "points": s.per,
+        "guides": s.guides.count(),
+        "guidePoints": s.guides.per,
+    }))
 }
 
 /// Names, labels and ranges a client needs to build its controls.
@@ -179,10 +179,26 @@ pub fn catalog(model: &Model) -> Value {
         "appearance": {
             "ranges": Appearance::ranges().iter().map(|(n, lo, hi)| (n.to_string(), json!([lo, hi]))).collect::<Map<_, _>>(),
             "eyeColors": eye_colors(),
-            "hairStyles": hair_styles(model),
-            "browStyles": strand_styles(model, "brows"),
+        },
+        "hair": {
+            "styles": STYLES.iter().map(|s| json!({ "id": s.id, "label": s.label, "area": s.area })).collect::<Vec<_>>(),
+            "areas": Area::ALL,
+            "shape": settings(Shape::RANGES),
+            "material": settings(Material::RANGES),
+            "physics": settings(Physics::RANGES),
+            "brushRadius": { "min": GROOM_RADIUS_MM.0, "max": GROOM_RADIUS_MM.1 },
+            "maxWind": MAX_WIND,
         },
     })
+}
+
+/// What the viewport derives from a hair group.
+#[derive(Serialize)]
+struct HairLook {
+    /// Changes when the strands have to be fetched again.
+    key: String,
+    absorption: [f32; 3],
+    color: [f32; 3],
 }
 
 #[derive(Serialize)]
@@ -194,9 +210,18 @@ struct Snapshot<'a> {
     /// Weights of all blendshapes, including those the gaze drives.
     weights: &'a [f32],
     /// Linear RGB colors derived from the appearance.
-    hair_color: [f32; 3],
     iris: [[f32; 3]; 2],
+    /// In the order of the hair groups.
+    hair: Vec<HairLook>,
     history: Vec<Value>,
+}
+
+fn hair_look(g: &Group) -> HairLook {
+    HairLook { key: g.strand_key(), absorption: g.material.absorption(), color: g.material.color() }
+}
+
+fn settings(ranges: &[(&str, f32, f32, f32)]) -> Map<String, Value> {
+    ranges.iter().map(|(n, lo, hi, at)| ((*n).to_owned(), json!([lo, hi, at]))).collect()
 }
 
 /// The state and the geometry that changed since the last call:
@@ -210,8 +235,8 @@ pub fn sync_packet(session: &mut Session, full: bool) -> Vec<u8> {
         document: session.document(),
         view: session.view(),
         weights: &session.evaluated().weights,
-        hair_color: look.hair_color(),
         iris: [outer, inner],
+        hair: session.document().hair.groups.iter().map(hair_look).collect(),
         history: recent.map(|e| json!({ "label": e.label, "origin": e.origin })).collect(),
     };
     let mut head = serde_json::to_vec(&snapshot).expect("snapshots always serialize");

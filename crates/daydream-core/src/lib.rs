@@ -12,6 +12,7 @@ pub mod error;
 pub mod evaluate;
 pub mod export;
 pub mod expression;
+pub mod groom;
 pub mod model;
 pub mod pick;
 pub mod project;

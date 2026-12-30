@@ -12,9 +12,9 @@ use crate::appearance::{Appearance, Tissue};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::evaluate::{Evaluator, vertex_normals};
-use crate::model::{
-    Hairstyle, Model, PART_CORNEA, PART_EYE, PART_TEETH_LOWER, PART_TEETH_UPPER, PART_TONGUE, Strands, smoothstep as smooth,
-};
+use crate::groom::carry::{carry, place};
+use crate::groom::strands;
+use crate::model::{Model, PART_CORNEA, PART_EYE, PART_TEETH_LOWER, PART_TEETH_UPPER, PART_TONGUE, smoothstep as smooth};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -341,48 +341,34 @@ pub fn glb(model: &Model, doc: &Document, options: Options) -> Result<Vec<u8>> {
     }
 
     if options.hair {
-        let c = look.hair_color();
-        let hair = w.material(json!({ "name": "Hair", "doubleSided": true, "pbrMetallicRoughness": shade(c, 0.45) }));
-        let lash = w.material(json!({ "name": "Lashes", "doubleSided": true, "pbrMetallicRoughness": shade([0.008, 0.006, 0.005], 0.5) }));
         // Strands follow the exported pose; they carry no morph targets.
-        for s in &model.strands {
-            let wanted = match s.info.kind.as_str() {
-                "lashes" => look.lash_length > 0.0,
-                _ => s.info.id == format!("brow_{}", look.brow_style),
-            };
-            if wanted {
-                let lines = rooted(s, &eval.posed, look);
-                let material = if s.info.kind == "lashes" { lash } else { hair };
-                ribbons(&mut w, &s.info.label, &lines, material);
-            }
-        }
-        if let Some(style) = model.hairstyle(&look.hair_style) {
-            ribbons(&mut w, &style.label, &carried(style, model, &eval.rest), hair);
+        for g in doc.hair.groups.iter().filter(|g| g.visible) {
+            let m = &g.material;
+            let material = w.material(
+                json!({ "name": g.name, "doubleSided": true, "pbrMetallicRoughness": shade(m.color(), 0.25 + 0.6 * m.roughness) }),
+            );
+            let s = strands::build(model, g);
+            let guides = carry(model, &s.guides, g.attach, &eval.posed);
+            let points = place(model, g.attach, &s, &guides, &eval.posed);
+            let lines: Vec<Line> = points
+                .chunks_exact(s.per)
+                .zip(&s.width)
+                .map(|(p, width)| Line {
+                    points: p,
+                    outward: (p[0] - Vec3::new(0.0, 0.315, 0.010)).normalize_or(Vec3::Y),
+                    width: 0.5 * width,
+                })
+                .collect();
+            ribbons(&mut w, &g.name, &lines, g.shape.taper, material);
         }
     }
     Ok(w.finish(&doc.name))
 }
 
-struct Line {
-    points: Vec<Vec3>,
+struct Line<'a> {
+    points: &'a [Vec3],
     outward: Vec3,
     width: f32,
-}
-
-fn rooted(s: &Strands, p: &[Vec3], look: &Appearance) -> Vec<Line> {
-    let brows = s.info.kind != "lashes";
-    let count = if brows { (s.root.len() as f32 * look.brow_density) as usize } else { s.root.len() };
-    let scale = if brows { 1.0 } else { look.lash_length };
-    (0..count)
-        .map(|k| {
-            let ids = s.root[k].map(usize::from);
-            let root = (0..3).map(|i| p[ids[i]] * s.bary[k][i]).sum::<Vec3>();
-            let frame = root_frame(ids.map(|i| p[i]));
-            let offsets = &s.offset[k * s.info.points..(k + 1) * s.info.points];
-            let points = offsets.iter().map(|o| root + frame * (Vec3::from(*o) * scale)).collect();
-            Line { points, outward: frame.z_axis, width: s.width[k] }
-        })
-        .collect()
 }
 
 /// The frame of `tools/assets/strands.py`: first edge, bitangent, normal.
@@ -392,37 +378,18 @@ pub fn root_frame(t: [Vec3; 3]) -> Mat3 {
     Mat3::from_cols(x, n.cross(x), n)
 }
 
-fn carried(style: &Hairstyle, model: &Model, rest: &[Vec3]) -> Vec<Line> {
-    let moved: Vec<Vec3> = style.control_vertex.iter().map(|v| rest[*v as usize] - model.positions[*v as usize]).collect();
-    let per = style.points_per_strand;
-    style
-        .points
-        .chunks_exact(per)
-        .enumerate()
-        .map(|(k, points)| {
-            let blend = |from: usize| {
-                (from..from + 4).map(|i| moved[style.control[k][i] as usize] * (style.weight[k][i] as f32 / 255.0)).sum::<Vec3>()
-            };
-            let (root, tip) = (blend(0), blend(4));
-            let points: Vec<Vec3> = points.iter().enumerate().map(|(i, p)| *p + root.lerp(tip, i as f32 / (per - 1) as f32)).collect();
-            let outward = (points[0] - Vec3::new(0.0, 0.315, 0.010)).normalize_or(Vec3::Y);
-            Line { points, outward, width: style.width[k] }
-        })
-        .collect()
-}
-
 /// Flat ribbons facing away from the head.
-fn ribbons(w: &mut Writer, name: &str, lines: &[Line], material: usize) {
+fn ribbons(w: &mut Writer, name: &str, lines: &[Line], taper: f32, material: usize) {
     let (mut p, mut n, mut index) = (Vec::new(), Vec::new(), Vec::new());
     for line in lines {
         let count = line.points.len();
         for (i, q) in line.points.iter().enumerate() {
             let along = line.points[(i + 1).min(count - 1)] - line.points[i.saturating_sub(1)];
             let side = along.cross(line.outward).normalize_or(Vec3::X);
-            let taper = 1.0 - (i as f32 / (count - 1) as f32).powi(3);
+            let narrow = 1.0 - taper * (i as f32 / (count - 1) as f32).powi(2);
             // Exported strands are wider than drawn ones, which are smoothed
             // by the viewport.
-            let half = side * line.width * 1.6 * taper.max(0.08);
+            let half = side * line.width * 1.6 * narrow.max(0.08);
             if i + 1 < count {
                 let v = p.len() as u32;
                 index.extend([v, v + 2, v + 1, v + 1, v + 2, v + 3]);

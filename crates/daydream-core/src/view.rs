@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::document::Document;
 use crate::error::{Error, Result, check_range};
 use crate::evaluate::Evaluator;
+use crate::groom::edit::MAX_WIND;
+use crate::groom::sim::Motion;
 use crate::model::Model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -78,11 +80,25 @@ pub enum Shading {
     Wireframe,
 }
 
+/// Hair motion preview.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct HairView {
+    pub simulate: bool,
+    pub motion: Motion,
+    /// Wind speed in meters per second.
+    pub wind: f32,
+    /// 0 blows towards the face, 90 from the character's left.
+    pub wind_direction: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub camera: Camera,
     pub lighting: Lighting,
     pub shading: Shading,
+    #[serde(default)]
+    pub hair: HairView,
 }
 
 /// Partial view change; omitted fields keep their value.
@@ -101,6 +117,14 @@ pub struct ViewPatch {
     pub light_rotation: Option<f32>,
     pub exposure: Option<f32>,
     pub shading: Option<Shading>,
+    /// Simulate hair.
+    pub simulate_hair: Option<bool>,
+    /// Move the head to see hair in motion.
+    pub motion: Option<Motion>,
+    /// Wind speed in meters per second.
+    pub wind: Option<f32>,
+    /// 0 blows towards the face, 90 from the character's left.
+    pub wind_direction: Option<f32>,
 }
 
 impl Default for View {
@@ -109,6 +133,7 @@ impl Default for View {
             camera: Camera { azimuth: 22.0, elevation: 2.0, distance: 1.05, target: [0.0, 0.245, 0.02], fov: 26.0 },
             lighting: Lighting { preset: LightingPreset::Studio, intensity: 1.0, rotation: 0.0, exposure: 0.0 },
             shading: Shading::Realistic,
+            hair: HairView::default(),
         }
     }
 }
@@ -145,6 +170,11 @@ impl View {
         l.rotation = patch.light_rotation.unwrap_or(l.rotation);
         l.exposure = patch.exposure.unwrap_or(l.exposure);
         next.shading = patch.shading.unwrap_or(next.shading);
+        let h = &mut next.hair;
+        h.simulate = patch.simulate_hair.unwrap_or(h.simulate);
+        h.motion = patch.motion.unwrap_or(h.motion);
+        h.wind = patch.wind.unwrap_or(h.wind);
+        h.wind_direction = patch.wind_direction.unwrap_or(h.wind_direction);
         next.validate()?;
         *self = next;
         Ok(())
@@ -158,6 +188,8 @@ impl View {
         check_range("light_intensity", self.lighting.intensity, 0.0, 4.0)?;
         check_range("light_rotation", self.lighting.rotation, -360.0, 360.0)?;
         check_range("exposure", self.lighting.exposure, -4.0, 4.0)?;
+        check_range("wind", self.hair.wind, 0.0, MAX_WIND)?;
+        check_range("wind_direction", self.hair.wind_direction, -360.0, 360.0)?;
         if self.camera.target.iter().all(|t| t.is_finite() && t.abs() <= 2.0) {
             Ok(())
         } else {

@@ -74,7 +74,7 @@ fn invalid_edits_change_nothing() {
         json!({ "type": "set_expression", "weights": { "eyes_look_up_l": 0.5 } }),
         json!({ "type": "set_gaze", "yaw": 90, "pitch": 0 }),
         json!({ "type": "new_character", "preset": "nobody" }),
-        json!({ "type": "set_appearance", "changes": { "hair_style": "mohawk" } }),
+        json!({ "type": "set_appearance", "changes": { "eye_color": "plaid" } }),
         json!({ "type": "set_appearance", "changes": { "skin_melanin": 2 } }),
         json!({ "type": "move_handles", "moves": [{ "handle": "chin", "displacement": [0, 900, 0] }] }),
         json!({ "type": "sculpt", "strokes": [{ "tool": "grab", "radius": 20, "strength": 1, "at": { "handle": "chin" } }] }),
