@@ -13,6 +13,8 @@ pub struct CaptureRequest {
     pub height: u32,
     /// Draw the rig handles over the image.
     pub rig: bool,
+    /// Draw every strand and average many images, which takes seconds.
+    pub film: bool,
 }
 
 /// What the server needs from the application around it.
