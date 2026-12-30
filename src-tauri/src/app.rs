@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use daydream_core::groom::live::Live;
 use daydream_core::{Model, Session, project};
 use daydream_mcp::{CaptureRequest, Host, Server};
 use serde::Serialize;
@@ -18,12 +19,15 @@ use crate::settings::Settings;
 
 const AUTOSAVE: Duration = Duration::from_secs(15);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
+const FILM_TIMEOUT: Duration = Duration::from_secs(180);
 
 type Reply = oneshot::Sender<Result<Vec<u8>, String>>;
 
 pub struct App {
     pub handle: AppHandle,
     session: Mutex<Session>,
+    /// Hair motion preview. Locked before the session when both are needed.
+    pub hair: Mutex<Live>,
     path: Mutex<Option<PathBuf>>,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
@@ -52,6 +56,7 @@ impl App {
         let undecided = AtomicBool::new(recovery_path.is_file());
         Ok(Arc::new(Self {
             session: Mutex::new(Session::new(model)?),
+            hair: Mutex::default(),
             settings: Mutex::new(Settings::load(&settings_path)),
             path: Mutex::default(),
             settings_path,
@@ -153,6 +158,7 @@ struct CaptureEvent {
     width: u32,
     height: u32,
     rig: bool,
+    film: bool,
 }
 
 impl Host for App {
@@ -169,9 +175,9 @@ impl Host for App {
             let id = self.next_capture.fetch_add(1, Ordering::Relaxed);
             let (send, receive) = oneshot::channel();
             lock(&self.captures).insert(id, send);
-            let event = CaptureEvent { id, width: r.width, height: r.height, rig: r.rig };
+            let event = CaptureEvent { id, width: r.width, height: r.height, rig: r.rig, film: r.film };
             self.handle.emit("capture", event).map_err(|e| e.to_string())?;
-            let result = tokio::time::timeout(CAPTURE_TIMEOUT, receive).await;
+            let result = tokio::time::timeout(if r.film { FILM_TIMEOUT } else { CAPTURE_TIMEOUT }, receive).await;
             lock(&self.captures).remove(&id);
             match result {
                 Ok(Ok(png)) => png,
