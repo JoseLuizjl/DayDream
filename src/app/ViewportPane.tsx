@@ -1,13 +1,16 @@
 import { useEffect, useRef } from "react";
-import { BRUSH_TOOLS, TOOLS } from "../panels/tools";
+import { GROOM_TOOLS } from "../panels/hair/settings";
+import { BRUSH_TOOLS, toolsFor } from "../panels/tools";
 import { currentViewport, start } from "../state/editor";
-import { set, useStore } from "../state/store";
+import { set, useHairGroup, useStore } from "../state/store";
 import { Segmented, Toggle } from "../ui/controls";
-import { attachPointer, isBrush } from "../viewport/pointer";
+import { attachPointer, groomTool, isBrush } from "../viewport/pointer";
 
 /** Settings of the active tool, next to where they are used. */
 function ToolOptions() {
-  const { tool, rigTarget, symmetric, radius, strength } = useStore();
+  const { tool, rigTarget, symmetric, radius, strength, groomRadius, groomStrength } = useStore();
+  const group = useHairGroup();
+  const groom = groomTool(tool);
   if (tool === "orbit") return null;
   return (
     <div className="tool-options">
@@ -24,6 +27,11 @@ function ToolOptions() {
           {BRUSH_TOOLS.find((t) => t.id === tool)!.label} {radius.toFixed(1)} mm, {Math.round(strength * 100)}%
         </span>
       )}
+      {groom && (
+        <span className="readout">
+          {GROOM_TOOLS.find((t) => t.id === groom)!.label} {group?.name.toLowerCase()} {groomRadius.toFixed(1)} mm, {Math.round(groomStrength * 100)}%
+        </span>
+      )}
       <Toggle label="Mirror" checked={symmetric} onChange={(v) => set({ symmetric: v })} />
     </div>
   );
@@ -34,7 +42,8 @@ export function ViewportPane() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const started = useRef(false);
-  const { phase, tool } = useStore();
+  const { phase, tool, panel, showGuides } = useStore();
+  const group = useHairGroup()?.id ?? null;
 
   useEffect(() => {
     // Strict mode mounts twice; the GPU context must be created once.
@@ -55,7 +64,12 @@ export function ViewportPane() {
     if (phase !== "ready") return;
     currentViewport()?.showRig(tool === "rig");
     if (!isBrush(tool)) currentViewport()?.setBrushCursor(null, 0, 0, false);
+    if (!groomTool(tool)) currentViewport()?.setGroomCursor(null);
   }, [tool, phase]);
+
+  useEffect(() => {
+    if (phase === "ready") currentViewport()?.hair.setGuides(panel === "hair" && showGuides ? group : null);
+  }, [phase, panel, showGuides, group]);
 
   return (
     <main className="viewport" ref={pane}>
@@ -64,7 +78,7 @@ export function ViewportPane() {
       {phase === "ready" && (
         <>
           <div className="toolbar" role="toolbar" aria-label="Tools" aria-orientation="vertical">
-            {TOOLS.map((t) => (
+            {toolsFor(panel).map((t) => (
               <button key={t.id} type="button" className="icon-button" aria-pressed={tool === t.id} aria-label={t.label} title={`${t.label} (${t.key})`} onClick={() => set({ tool: t.id })}>
                 {t.icon}
               </button>

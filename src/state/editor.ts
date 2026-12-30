@@ -95,13 +95,13 @@ async function subscribe() {
   await listen<string>("autosave-failed", ({ payload }) => notify(`Automatic recovery could not save: ${payload}`, "error"));
 }
 
-async function answerCapture({ id, width, height, rig }: CaptureRequest) {
+async function answerCapture({ id, width, height, rig, film }: CaptureRequest) {
   try {
     let png: Uint8Array | null = null;
     // Queued behind pending edits, so the image shows all of them.
     await queue.push(async () => {
       receive(await api.sync(false), false);
-      png = await viewport!.capture(width, height, rig);
+      png = await viewport!.capture(width, height, rig, film);
     });
     if (!png) throw new Error("the viewport could not render");
     await api.captured(id, png);
@@ -178,9 +178,9 @@ export const exportGlb = (morphs: boolean, hair: boolean, size: number) =>
     if (done) notify(`Exported ${done}`);
   });
 
-export const saveImage = (width: number, height: number) =>
+export const saveImage = (width: number, height: number, film: boolean) =>
   queue.push(async () => {
-    const done = await api.savePng(await viewport!.capture(width, height, false));
+    const done = await api.savePng(await viewport!.capture(width, height, false, film));
     if (done) notify(`Saved ${done}`);
   });
 

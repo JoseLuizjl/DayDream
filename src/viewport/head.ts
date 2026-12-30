@@ -3,7 +3,7 @@ import {
   RGBAFormat, ShaderMaterial, Texture, Vector2, Vector3, Vector4, type IUniform, CustomBlending, OneFactor, AddEquation,
 } from "three";
 import type { Bundle, GeometryPacket } from "../backend/bundle";
-import type { Appearance, Configuration, Shading, Snapshot } from "../backend/types";
+import type { Appearance, Configuration, Shading, Snapshot, Vec3 } from "../backend/types";
 import { MAX_SHAPES } from "./shaders/deform";
 import { corneaFragment, eyeFragment, eyeVertex } from "./shaders/eye";
 import { mouthFragment, mouthVertex } from "./shaders/mouth";
@@ -15,7 +15,6 @@ export interface ModelMeta {
   shapes: string[];
   morphWidth: number;
   morphRows: number;
-  strands: { id: string; kind: "lashes" | "brows"; strands: number; points: number }[];
   handles: { id: string; vertex: number }[];
 }
 
@@ -31,6 +30,12 @@ export interface HeadTextures {
 const CONFIGURATIONS: Configuration[] = ["head", "head_neck", "head_shoulders"];
 const CLAY = new Color(0.50, 0.475, 0.455);
 const CLAY_DARK = new Color(0.115, 0.115, 0.12);
+
+/** Color of short hair on the skin, and how much of the skin it covers. */
+export interface Undercoat {
+  cover: number;
+  color: Vec3;
+}
 
 /** Skin, eyes and mouth. Geometry arrives from the core; the GPU poses it. */
 export class HeadMesh {
@@ -136,7 +141,7 @@ export class HeadMesh {
       ...lights, ...this.morph, ...clay,
       uTissue: { value: maps[0] }, uSurface: { value: maps[1] }, uNormalMap: { value: maps[2] }, uPores: { value: textures.pores },
       uMelanin: { value: 0 }, uBlood: { value: 0 }, uCarotene: { value: 0 }, uVariation: { value: 1 }, uFreckles: { value: 0 }, uDetail: { value: 1 },
-      uGloss: { value: 0.5 }, uLipColor: { value: 0.5 }, uHairColor: { value: new Vector3() }, uScalp: { value: 0 }, uMouthOpen: { value: 0 }, uPoreLevel: { value: 1 },
+      uGloss: { value: 0.5 }, uLipColor: { value: 0.5 }, uHairColor: { value: new Vector3() }, uScalp: { value: 0 }, uPeltColor: { value: new Vector3() }, uPelt: { value: 0 }, uMouthOpen: { value: 0 }, uPoreLevel: { value: 1 },
     });
     // Pushed back so wireframe lines sit on top.
     const offset = { polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 };
@@ -273,7 +278,8 @@ export class HeadMesh {
     });
   }
 
-  setAppearance(s: Snapshot, scalp: number) {
+  /** `scalp` and `pelt` tint the skin below dense hair and fur. */
+  setAppearance(s: Snapshot, scalp: Undercoat, pelt: Undercoat) {
     const look: Appearance = s.document.appearance;
     for (const m of [this.skin, this.bust]) {
       const u = m.uniforms;
@@ -285,8 +291,10 @@ export class HeadMesh {
       u.uDetail.value = look.skin_detail;
       u.uGloss.value = look.skin_gloss;
       u.uLipColor.value = look.lip_color;
-      u.uScalp.value = scalp;
-      (u.uHairColor.value as Vector3).fromArray(s.hairColor);
+      u.uScalp.value = scalp.cover;
+      (u.uHairColor.value as Vector3).fromArray(scalp.color);
+      u.uPelt.value = pelt.cover;
+      (u.uPeltColor.value as Vector3).fromArray(pelt.color);
     }
     for (const m of this.eyeMaterials) {
       (m.uniforms.uIrisOuter.value as Vector3).fromArray(s.iris[0]);

@@ -1,4 +1,4 @@
-import { PerspectiveCamera, Vector2, Vector3 } from "three";
+import { Matrix4, PerspectiveCamera, Quaternion, Vector2, Vector3 } from "three";
 import type { Camera, Ray } from "../backend/types";
 import { direction } from "./lights";
 
@@ -9,6 +9,11 @@ const wrap = (a: number) => ((((a + 180) % 360) + 360) % 360) - 180;
 export class OrbitCamera {
   readonly three = new PerspectiveCamera(26, 1, 0.02, 12);
   state: Camera = { azimuth: 0, elevation: 0, distance: 1, target: [0, 0.27, 0.02], fov: 26 };
+  /**
+   * Where a motion preview has moved the head. Everything is drawn relative to
+   * the head, so the camera moves the other way.
+   */
+  readonly placement = new Matrix4();
   private from: Camera | null = null;
   private to: Camera | null = null;
   private started = 0;
@@ -55,8 +60,8 @@ export class OrbitCamera {
   pan(dx: number, dy: number, height: number) {
     this.to = null;
     const scale = (2 * this.state.distance * Math.tan((this.state.fov * Math.PI) / 360)) / height;
-    const right = new Vector3().setFromMatrixColumn(this.three.matrixWorld, 0);
-    const up = new Vector3().setFromMatrixColumn(this.three.matrixWorld, 1);
+    const right = new Vector3().setFromMatrixColumn(this.three.matrixWorld, 0).transformDirection(this.placement);
+    const up = new Vector3().setFromMatrixColumn(this.three.matrixWorld, 1).transformDirection(this.placement);
     const t = new Vector3(...this.state.target).addScaledVector(right, -dx * scale).addScaledVector(up, dy * scale);
     this.state.target = [clamp(t.x, -0.6, 0.6), clamp(t.y, -0.4, 0.8), clamp(t.z, -0.6, 0.6)];
     this.apply();
@@ -78,6 +83,8 @@ export class OrbitCamera {
     c.position.copy(direction(azimuth, elevation)).multiplyScalar(distance).add(new Vector3(...target));
     c.lookAt(...target);
     c.updateProjectionMatrix();
+    c.updateMatrix();
+    c.matrix.premultiply(this.placement.clone().invert()).decompose(c.position, c.quaternion as Quaternion, c.scale);
     c.updateMatrixWorld();
   }
 

@@ -22,6 +22,7 @@ const CENTER_CURVES = [
 
 const COLORS = { left: "#7fa8c9", right: "#cf7f6b", center: "#d9b36a" } as const;
 const COPPER = "#d08a5c";
+const HEAD_CENTER = new Vector3(0, 0.3, 0);
 
 export interface Marker {
   id: string;
@@ -35,6 +36,8 @@ export interface OverlayState {
   active: string | null;
   hover: string | null;
   brush: { hit: Hit; radius: number; hardness: number; symmetric: boolean } | null;
+  /** Groom brushes reach through the hair, so they show as a plain circle. */
+  groom?: { x: number; y: number; radius: number } | null;
   gizmo: boolean;
 }
 
@@ -176,6 +179,16 @@ function drawBrush(g: G, camera: PerspectiveCamera, brush: NonNullable<OverlaySt
 export function drawOverlay(g: G, camera: PerspectiveCamera, state: OverlayState, width: number, height: number) {
   if (state.markers) drawRig(g, camera, state, width, height);
   if (state.brush) drawBrush(g, camera, state.brush, width, height);
+  if (state.groom) {
+    const { x, y, radius } = state.groom;
+    // The circle has its true size at the middle of the head.
+    const scale = height / (2 * Math.tan((camera.fov * Math.PI) / 360) * camera.position.distanceTo(HEAD_CENTER));
+    g.strokeStyle = COPPER;
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.arc(x, y, radius * scale, 0, 7);
+    g.stroke();
+  }
   if (state.gizmo) drawGizmo(g, camera, width);
 }
 

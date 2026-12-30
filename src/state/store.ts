@@ -1,8 +1,8 @@
 import { create } from "zustand";
-import type { AgentStatus, BrushTool, Catalog, FileState, RigTarget, Snapshot } from "../backend/types";
+import type { AgentStatus, BrushTool, Catalog, FileState, GroomTool, HairGroup, RigTarget, Snapshot } from "../backend/types";
 import type { FrameStats, Quality } from "../viewport/viewport";
 
-export type Tool = "orbit" | "rig" | BrushTool;
+export type Tool = "orbit" | "rig" | BrushTool | `hair:${GroomTool}`;
 export type Panel = "character" | "shape" | "sculpt" | "expression" | "skin" | "hair";
 
 export interface Notice {
@@ -40,6 +40,12 @@ interface State {
   hardness: number;
   /** Pinch spreads and inflate deflates while set. */
   inverted: boolean;
+  /** Hair group being edited; the first one when it is gone. */
+  hairGroup: string | null;
+  groomRadius: number;
+  groomStrength: number;
+  groomInverted: boolean;
+  showGuides: boolean;
   preferences: Preferences;
   adapter: string;
   frame: { ms: number } | null;
@@ -74,6 +80,11 @@ export const useStore = create<State>()(() => ({
   strength: 0.6,
   hardness: 0.5,
   inverted: false,
+  hairGroup: null,
+  groomRadius: 28,
+  groomStrength: 0.5,
+  groomInverted: false,
+  showGuides: false,
   preferences: savedPreferences(),
   adapter: "",
   frame: null,
@@ -84,6 +95,18 @@ export const useStore = create<State>()(() => ({
 
 export const set = useStore.setState;
 export const get = useStore.getState;
+
+const chosenGroup = ({ snapshot, hairGroup }: State): HairGroup | undefined => {
+  const groups = snapshot?.document.hair ?? [];
+  return groups.find((g) => g.id === hairGroup) ?? groups[0];
+};
+export const useHairGroup = () => useStore(chosenGroup);
+export const hairGroup = () => chosenGroup(get());
+
+/** Panels bring their own brushes; a brush of another panel is put down. */
+export function showPanel(panel: Panel) {
+  set((s) => ({ panel, tool: s.tool !== "orbit" && s.tool !== "rig" && s.tool.startsWith("hair:") !== (panel === "hair") ? "orbit" : s.tool }));
+}
 
 export function prefer(change: Partial<Preferences>) {
   const preferences = { ...get().preferences, ...change };

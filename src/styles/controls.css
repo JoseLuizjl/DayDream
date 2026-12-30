@@ -73,3 +73,11 @@ input.scrub-input { height: 20px; padding: 0 6px; font: 11px/18px var(--mono); t
 .menu-heading { padding: 7px 9px 3px; color: var(--faint); font-size: 11px; border-top: 1px solid var(--edge); }
 .menu-heading:first-child { border-top: 0; }
 kbd { font: 10px var(--mono); color: var(--faint); }
+
+.groups { display: flex; flex-direction: column; gap: 1px; margin-bottom: 4px; list-style: none; }
+.groups li { display: flex; align-items: center; border-radius: 3px; }
+.groups li[data-selected="true"] { background: var(--copper-dim); }
+.group-name { flex: 1; justify-content: space-between; min-width: 0; height: 24px; background: none; }
+.group-name[aria-pressed="true"] { background: none; color: #f6e7da; }
+.group-name small { color: var(--muted); font-size: 11px; }
+.groups .icon-button { flex: none; width: 24px; height: 24px; }

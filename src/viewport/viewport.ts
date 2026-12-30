@@ -1,13 +1,13 @@
 import { Vector2, Vector3 } from "three";
 import { api } from "../backend/api";
 import { Bundle, type GeometryPacket } from "../backend/bundle";
-import type { Camera, HandleInfo, Hit, Ray, Snapshot } from "../backend/types";
+import type { Camera, HairGroup, HandleInfo, Hit, Ray, Snapshot } from "../backend/types";
 import { OrbitCamera } from "./camera";
 import { Follower } from "./follower";
-import { HeadMesh, type ModelMeta } from "./head";
+import { HairStage } from "./hair/stage";
+import { HeadMesh, type ModelMeta, type Undercoat } from "./head";
 import { drawOverlay, gizmoAt, markerAt, type Marker, type OverlayState } from "./overlay";
 import { encodePng, loadTexture, Renderer } from "./renderer";
-import { Hair, RootedStrands, type HairMeta } from "./strands";
 
 export type Quality = "high" | "low";
 
@@ -20,8 +20,11 @@ export interface FrameStats {
   height: number;
 }
 
-/** How much of the scalp a hairstyle leaves to the painted base. */
-const SCALP: Record<string, number> = { none: 0, buzz: 0.55, crop: 0.8, side_part: 0.8, bob: 0.9, long: 0.9, bun: 0.95, curls: 0.9 };
+/** Images averaged while nothing moves. */
+const STILL_IMAGES = { high: 24, low: 8 } as const;
+/** Images averaged for a capture, and for one of film quality. */
+const CAPTURE_IMAGES = 16;
+const FILM_IMAGES = 96;
 
 export class Viewport {
   readonly renderer: Renderer;
@@ -31,10 +34,7 @@ export class Viewport {
 
   private readonly head: HeadMesh;
   private readonly follower: Follower;
-  private readonly lashes: RootedStrands;
-  private readonly brows = new Map<string, RootedStrands>();
-  private hair: Hair | null = null;
-  private wantedHair = "none";
+  readonly hair: HairStage;
   private readonly template: Float32Array;
   private readonly handles: { info: HandleInfo; vertex: number }[];
   private snapshot: Snapshot | null = null;
@@ -44,6 +44,10 @@ export class Viewport {
   private easing = 0;
   private quality: Quality = "high";
   private frame = 0;
+  /** Images averaged so far of what is on screen. */
+  private images = 0;
+  /** A capture uses the shadow maps and strand poses of the scene. */
+  private capturing = false;
   private width = 1;
   private height = 1;
   private readonly context: CanvasRenderingContext2D;
@@ -71,18 +75,15 @@ export class Viewport {
     this.weights = new Float32Array(meta.shapes.length);
     this.target = new Float32Array(meta.shapes.length);
     this.handles = handles.map((info) => ({ info, vertex: meta.handles.find((h) => h.id === info.id)!.vertex }));
-    const followed = [...this.handles.map((h) => h.vertex), ...meta.strands.flatMap((s) => [...model.u16(`${s.id}.root`)])];
-    this.follower = new Follower(model, followed, head);
+    this.follower = new Follower(model, this.handles.map((h) => h.vertex), head);
     renderer.scene.add(head.group);
     renderer.shadowScene.add(head.shadow);
-    const strands = (id: string) => {
-      const s = new RootedStrands(model, meta.strands.find((x) => x.id === id)!, this.follower, renderer.lights);
-      renderer.scene.add(s.ribbons.mesh);
-      return s;
+    this.hair = new HairStage(renderer, model, head);
+    this.hair.onChange = () => {
+      this.place();
+      this.invalidate();
     };
-    this.lashes = strands("lashes");
-    (this.lashes.ribbons.uniforms.uColor.value as Vector3).set(0.008, 0.006, 0.005);
-    for (const s of meta.strands) if (s.kind === "brows") this.brows.set(s.id, strands(s.id));
+    renderer.onShadow = () => this.hair.light();
     renderer.setQuality(true);
   }
 
@@ -91,6 +92,7 @@ export class Viewport {
   }
 
   resize(width: number, height: number) {
+    if (this.capturing) return void setTimeout(() => this.resize(width, height), 50);
     this.width = Math.max(1, Math.round(width));
     this.height = Math.max(1, Math.round(height));
     const ratio = this.quality === "high" ? Math.min(devicePixelRatio, 2) : Math.min(devicePixelRatio, 1);
@@ -98,6 +100,7 @@ export class Viewport {
     this.overlayCanvas.width = this.width * devicePixelRatio;
     this.overlayCanvas.height = this.height * devicePixelRatio;
     this.camera.apply(this.width / this.height);
+    this.images = 0;
     // Setting the size clears the canvas; draw before the browser presents it.
     this.draw(performance.now());
   }
@@ -106,7 +109,8 @@ export class Viewport {
     this.quality = q;
     this.renderer.setQuality(q === "high");
     this.head.setDetail(q === "high");
-    this.hair?.setDensity(q === "high" ? 1 : 0.5);
+    this.hair.setQuality(q === "high");
+    this.renderer.setSamples(q === "high" ? 4 : 2);
     this.resize(this.width, this.height);
   }
 
@@ -114,7 +118,7 @@ export class Viewport {
   apply(s: Snapshot, geometry: GeometryPacket, ease: boolean) {
     const last = this.snapshot;
     this.snapshot = s;
-    const moved = this.head.applyGeometry(geometry);
+    this.head.applyGeometry(geometry);
     this.target = Float32Array.from(s.weights);
     if (!last || !ease) {
       this.weights.set(this.target);
@@ -128,59 +132,28 @@ export class Viewport {
     if (!last || JSON.stringify(last.view.lighting) !== JSON.stringify(s.view.lighting)) this.renderer.setLighting(s.view.lighting);
     if (!last) this.camera.go(s.view.camera, 0, false);
     this.applyLook(s);
-    if (moved) this.hair?.follow(this.head);
     this.pose();
+    this.hair.sync(s);
     this.invalidate();
   }
 
   private applyLook(s: Snapshot) {
-    const look = s.document.appearance;
-    const real = s.view.shading === "realistic";
-    this.head.setAppearance(s, real ? (SCALP[look.hair_style] ?? 0.9) : 0);
-    this.lashes.ribbons.mesh.visible = real && look.lash_length > 0;
-    for (const [id, b] of this.brows) {
-      b.ribbons.mesh.visible = real && id === `brow_${look.brow_style}` && look.brow_density > 0;
-      b.ribbons.mesh.geometry.instanceCount = Math.floor(b.ribbons.count * look.brow_density);
-      (b.ribbons.uniforms.uColor.value as Vector3).fromArray(s.hairColor).multiplyScalar(0.8);
-      b.ribbons.uniforms.uGray.value = look.hair_gray * 0.6;
-      b.ribbons.uniforms.uOpacity.value = 0.85;
-    }
-    if (look.hair_style !== this.wantedHair) {
-      this.wantedHair = look.hair_style;
-      void this.loadHair(look.hair_style);
-    }
-    if (this.hair) {
-      const u = this.hair.ribbons.uniforms;
-      (u.uColor.value as Vector3).fromArray(s.hairColor);
-      u.uGray.value = look.hair_gray;
-      this.hair.ribbons.mesh.visible = this.hair.ribbons.shadow.visible = real && this.hair.id === look.hair_style;
-      this.renderer.invalidateShadow();
-    }
+    const under = (area: HairGroup["area"], share: number): Undercoat => {
+      const at = s.document.hair.findIndex((g) => g.area === area && g.visible);
+      if (at < 0 || s.view.shading !== "realistic") return { cover: 0, color: [0, 0, 0] };
+      const { shape, weave } = s.document.hair[at];
+      // Braids and locks leave the scalp between them bare.
+      return { cover: share * Math.min(1, shape.density) * (weave === "none" ? 1 : 0.35), color: s.hair[at].color };
+    };
+    this.head.setAppearance(s, under("scalp", 0.95), under("pelt", 0.8));
   }
 
-  private hairReady: Promise<void> = Promise.resolve();
-
-  private loadHair(id: string): Promise<void> {
-    this.hairReady = (async () => {
-      const next = id === "none" ? null : new Hair(new Bundle<HairMeta>(await api.hair(id)), this.renderer.lights, this.template);
-      if (this.wantedHair !== id) return next?.ribbons.dispose();
-      if (this.hair) {
-        this.renderer.scene.remove(this.hair.ribbons.mesh);
-        this.renderer.shadowScene.remove(this.hair.ribbons.shadow);
-        this.hair.ribbons.dispose();
-      }
-      this.hair = next;
-      if (next) {
-        next.setDensity(this.quality === "high" ? 1 : 0.5);
-        next.follow(this.head);
-        this.renderer.scene.add(next.ribbons.mesh);
-        this.renderer.shadowScene.add(next.ribbons.shadow);
-      }
-      if (this.snapshot) this.applyLook(this.snapshot);
-      this.renderer.invalidateShadow();
-      this.invalidate();
-    })();
-    return this.hairReady;
+  /** Turn camera and lights around a head that the motion preview moves. */
+  private place() {
+    if (this.camera.placement.equals(this.hair.placement)) return;
+    this.camera.placement.copy(this.hair.placement);
+    this.camera.apply();
+    this.renderer.setPlacement(this.hair.placement);
   }
 
   /** Update everything that follows the expression. */
@@ -189,12 +162,11 @@ export class Viewport {
     const weight = (name: string) => this.weights[shapes.indexOf(name)];
     this.head.setWeights(this.weights);
     this.head.setGaze(...this.gaze);
-    this.follower.update(this.weights, [weight("eyes_closed_l"), weight("eyes_closed_r")]);
+    const closed: [number, number] = [weight("eyes_closed_l"), weight("eyes_closed_r")];
+    this.follower.update(this.weights, closed);
+    this.hair.follow(this.weights, closed);
     const byId = new Map(this.handles.map((h) => [h.info.id, h.vertex]));
     this.head.setLids((id) => this.follower.at(byId.get(id)!));
-    const look = this.snapshot!.document.appearance;
-    this.lashes.update(look.lash_length);
-    this.brows.get(`brow_${look.brow_style}`)?.update(1);
     this.renderer.invalidateShadow();
     if (this.overlay.markers) this.overlay.markers = this.markers();
   }
@@ -249,20 +221,37 @@ export class Viewport {
   }
 
   setBrushCursor(hit: Hit | null, radius: number, hardness: number, symmetric: boolean) {
+    if (!hit && !this.overlay.brush) return;
     this.overlay.brush = hit ? { hit, radius, hardness, symmetric } : null;
-    this.invalidate();
+    this.redrawOverlay();
   }
 
+  setGroomCursor(groom: OverlayState["groom"]) {
+    if (!groom && !this.overlay.groom) return;
+    this.overlay.groom = groom;
+    this.redrawOverlay();
+  }
+
+  /** Something changed: start a new image. */
   invalidate() {
+    this.images = 0;
+    this.schedule();
+  }
+
+  private schedule() {
     if (!this.frame) this.frame = requestAnimationFrame((now) => this.tick(now));
   }
 
   private tick(now: number) {
     this.frame = 0;
+    if (this.capturing) return;
     const gliding = this.camera.tick(now);
     const easing = this.ease(now);
+    if (gliding || easing) this.images = 0;
+    this.hair.tick(now);
     this.draw(now);
-    if (gliding || easing) this.invalidate();
+    if (gliding || easing || this.hair.simulating) this.schedule();
+    else if (this.images < STILL_IMAGES[this.quality]) this.schedule();
   }
 
   private ease(now: number): boolean {
@@ -279,17 +268,30 @@ export class Viewport {
 
   private draw(now: number) {
     if (!this.snapshot) return;
-    this.renderer.render(this.camera.three);
+    this.poseHair(this.renderer.canvas.height, this.camera);
+    this.renderer.render(this.camera.three, this.images++);
+    this.redrawOverlay();
+    this.onStats({ ms: performance.now() - now });
+  }
+
+  private redrawOverlay() {
     const g = this.context;
     g.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
     g.clearRect(0, 0, this.width, this.height);
     drawOverlay(g, this.camera.three, this.overlay, this.width, this.height);
-    this.onStats({ ms: performance.now() - now });
   }
 
-  /** Render the current state at any size, independent of the window. */
-  async capture(width: number, height: number, rig: boolean): Promise<Uint8Array> {
-    await this.hairReady;
+  private poseHair(height: number, camera: OrbitCamera, share = 1) {
+    const distance = camera.three.position.distanceTo(HairStage.center);
+    this.hair.update(2 * distance * this.renderer.pixelAngle(camera.three, height), share);
+  }
+
+  /**
+   * Render the current state at any size, independent of the window. Film
+   * quality draws every strand and averages many more images.
+   */
+  async capture(width: number, height: number, rig: boolean, film = false): Promise<Uint8Array> {
+    await this.hair.ready();
     if (!this.snapshot) throw new Error("the viewport is not ready");
     if (this.easing) {
       this.weights.set(this.target);
@@ -297,12 +299,24 @@ export class Viewport {
       this.easing = 0;
       this.pose();
     }
+    this.capturing = true;
+    try {
+      return await this.film(width, height, rig, film, this.snapshot.view.camera);
+    } finally {
+      this.capturing = false;
+      this.invalidate();
+    }
+  }
+
+  private async film(width: number, height: number, rig: boolean, film: boolean, view: Camera): Promise<Uint8Array> {
     const camera = new OrbitCamera();
-    camera.state = this.snapshot.view.camera;
+    camera.state = view;
     camera.apply(width / height);
-    const pixels = this.renderer.capture(camera.three, width, height);
+    camera.placement.copy(this.hair.placement);
+    camera.apply();
+    this.poseHair(height * 2, camera, film ? 4 : 2);
+    const pixels = await this.renderer.capture(camera.three, width, height, film ? FILM_IMAGES : CAPTURE_IMAGES, film);
     const markers = rig ? this.markers() : null;
-    this.invalidate();
     return encodePng(pixels, width, height, (g) => {
       if (markers) drawOverlay(g, camera.three, { markers, active: null, hover: null, brush: null, gizmo: false }, width, height);
     });
@@ -320,6 +334,8 @@ export class Viewport {
       const now = await new Promise<number>(requestAnimationFrame);
       this.camera.state.azimuth = start.azimuth + Math.sin((now - begun) / 700) * 40;
       this.camera.apply();
+      this.images = 0;
+      this.hair.tick(now);
       this.draw(now);
       // Reading a pixel waits for the GPU, so slow frames are not hidden.
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);

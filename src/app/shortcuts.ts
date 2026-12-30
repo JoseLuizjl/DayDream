@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import type { CameraPreset } from "../backend/types";
-import { TOOLS } from "../panels/tools";
+import { toolsFor } from "../panels/tools";
 import { changeView, newProject, open, redo, save, undo } from "../state/editor";
 import { get, set } from "../state/store";
+import { groomTool } from "../viewport/pointer";
 
 const VIEWS: Record<string, CameraPreset> = {
   Digit1: "front",
@@ -14,7 +15,7 @@ const VIEWS: Record<string, CameraPreset> = {
 };
 
 function handle(e: KeyboardEvent): boolean {
-  const { phase, dialog, catalog } = get();
+  const { phase, dialog, catalog, panel, tool: active } = get();
   if (phase !== "ready" || dialog) return false;
   const typing = e.target instanceof HTMLInputElement && e.target.type !== "checkbox";
   const key = e.key.toLowerCase();
@@ -33,10 +34,12 @@ function handle(e: KeyboardEvent): boolean {
   else if (key === "f") void changeView({ focus: "face" });
   else if (key === "a") void changeView({ focus: "all" });
   else if (key === "[" || key === "]") {
-    const { min, max } = catalog!.brushRadius;
-    set((s) => ({ radius: Math.min(max, Math.max(min, s.radius * (key === "]" ? 1.12 : 1 / 1.12))) }));
+    const grooming = groomTool(active) !== null;
+    const { min, max } = grooming ? catalog!.hair.brushRadius : catalog!.brushRadius;
+    const next = (r: number) => Math.min(max, Math.max(min, r * (key === "]" ? 1.12 : 1 / 1.12)));
+    set((s) => (grooming ? { groomRadius: next(s.groomRadius) } : { radius: next(s.radius) }));
   } else {
-    const tool = TOOLS.find((t) => t.key.toLowerCase() === key);
+    const tool = toolsFor(panel).find((t) => t.key.toLowerCase() === key);
     if (!tool) return false;
     set({ tool: tool.id });
   }

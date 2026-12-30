@@ -42,6 +42,8 @@ uniform float uGloss;
 uniform float uLipColor;
 uniform vec3 uHairColor;
 uniform float uScalp;
+uniform float uPelt;
+uniform vec3 uPeltColor;
 uniform float uMouthOpen;
 uniform float uPoreLevel;
 uniform int uClay;
@@ -121,6 +123,8 @@ void main() {
   }
   float scalp = vMask.x * uScalp;
   albedo = mix(albedo, uHairColor * 0.55 + albedo * 0.12, scalp * 0.85);
+  // Short undercoat below the drawn fur.
+  albedo = mix(albedo, uPeltColor * 0.55 + albedo * 0.10, uPelt * (1.0 - lips) * (1.0 - vMask.y));
   albedo *= mix(1.0, cavity, 0.16);
 
   float rough = clamp(0.74 - surface.r * (0.30 + 0.75 * uGloss), 0.22, 0.9);

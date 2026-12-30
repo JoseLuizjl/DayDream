@@ -50,25 +50,3 @@ export function SkinPanel() {
     </>
   );
 }
-
-export function HairPanel() {
-  const look = useStore((s) => s.snapshot!.document.appearance);
-  const options = useStore((s) => s.catalog!.appearance);
-  return (
-    <>
-      <Section title="Hairstyle">
-        <Choices label="Hairstyle" value={look.hair_style} options={named(options.hairStyles)} onChange={(hair_style) => change({ hair_style })} />
-      </Section>
-      <Section title="Color">
-        <Setting id="hair_melanin" label="Darkness" />
-        <Setting id="hair_redness" label="Red" />
-        <Setting id="hair_gray" label="Gray" />
-      </Section>
-      <Section title="Brows and lashes">
-        <Choices label="Brows" value={look.brow_style} options={named(options.browStyles)} onChange={(brow_style) => change({ brow_style })} />
-        <Setting id="brow_density" label="Brow density" />
-        <Setting id="lash_length" label="Lash length" />
-      </Section>
-    </>
-  );
-}
