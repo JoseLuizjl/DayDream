@@ -2,14 +2,17 @@ import { deform } from "./deform";
 import { lighting } from "./lighting";
 
 export const skinVertex = /* glsl */ `
+invariant gl_Position;
 ${deform}
 in vec3 aTemplate;
 in vec4 aMask;
+in vec4 aHair;
 out vec3 vWorld;
 out vec3 vNormal;
 out vec3 vTemplate;
 out vec2 vUv;
 out vec4 vMask;
+out vec4 vHair;
 
 void main() {
   vec3 p = position;
@@ -20,6 +23,7 @@ void main() {
   vTemplate = aTemplate;
   vUv = uv;
   vMask = aMask;
+  vHair = vec4(aHair.x, (aHair.yzw * 2.0 - 1.0 - 1.0 / 255.0) * 2.0);
   gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
 }
 `;
@@ -53,7 +57,13 @@ in vec3 vNormal;
 in vec3 vTemplate;
 in vec2 vUv;
 in vec4 vMask;
+in vec4 vHair;
 out vec4 outColor;
+
+/** Light from one direction that gets past the hair. */
+float pastHair(vec3 l) {
+  return clamp(vHair.x + dot(vHair.yzw, l), 0.0, 1.0);
+}
 
 vec3 tissueColor(vec3 tissue, float freckleMap) {
   float freckle = freckleMap * uFreckles * (1.0 - 0.6 * uMelanin);
@@ -122,7 +132,7 @@ void main() {
     cavity = mix(1.0, relief.w, 0.55 * uDetail * uPoreLevel * (1.0 - lips));
   }
   float scalp = vMask.x * uScalp;
-  albedo = mix(albedo, uHairColor * 0.55 + albedo * 0.12, scalp * 0.85);
+  albedo = mix(albedo, uHairColor * 0.55 + albedo * 0.10, scalp * 0.92);
   // Short undercoat below the drawn fur.
   albedo = mix(albedo, uPeltColor * 0.55 + albedo * 0.10, uPelt * (1.0 - lips) * (1.0 - vMask.y));
   albedo *= mix(1.0, cavity, 0.16);
@@ -148,24 +158,27 @@ void main() {
     vec3 l = uLightDir[i];
     vec3 wide = 1.0 / (1.0 / uLightSharp[i] + scatter);
     vec3 e = vec3(lobeIrradiance(dot(nr, l), wide.r), lobeIrradiance(dot(ng, l), wide.g), lobeIrradiance(dot(nb, l), wide.b));
-    vec3 s = i == 0 ? soft : vec3(mix(0.55, 1.0, ao));
+    // The key light has shadow maps.
+    float past = i == 0 ? 1.0 : pastHair(l);
+    vec3 s = i == 0 ? soft : vec3(mix(0.55, 1.0, ao) * past);
     diffuse += uLightColor[i] * e * s;
     // Ears glow when lit from behind.
     float back = pow(clamp(dot(v, -normalize(l + geo * 0.35)), 0.0, 1.0), 3.0);
-    diffuse += uLightColor[i] * vec3(0.85, 0.13, 0.05) * back * vMask.y * 0.55 * pale;
+    diffuse += uLightColor[i] * vec3(0.85, 0.13, 0.05) * back * vMask.y * 0.55 * pale * past;
     float lobe = 0.80 * specular(n, v, l, rough, uLightSharp[i], 0.028) + 0.20 * specular(n, v, l, rough * 0.62, uLightSharp[i], 0.028);
-    shine += uLightColor[i] * lobe * 3.14159265 * (i == 0 ? shade : mix(0.4, 1.0, ao)) * gloss;
+    shine += uLightColor[i] * lobe * 3.14159265 * (i == 0 ? shade : mix(0.4, 1.0, ao) * past) * gloss;
   }
   // Occluded skin turns red rather than gray.
   vec3 bounce = pow(vec3(clamp(ao, 0.0, 1.0)), 1.0 - 0.45 * albedo);
   diffuse *= mix(vec3(1.0), bounce, 0.55);
-  diffuse += skyColor(nr) * bounce;
+  float bare = mix(0.08, 1.0, vHair.x);
+  diffuse += skyColor(nr) * bounce * bare;
 
   float nv = clamp(dot(n, v), 0.0, 1.0);
   float open = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-  shine += skyColor(reflect(-v, n)) * ambientSpecular(nv, rough, 0.028) * open * gloss;
+  shine += skyColor(reflect(-v, n)) * ambientSpecular(nv, rough, 0.028) * open * gloss * bare;
   // Vellus hair catches light at grazing angles.
-  diffuse += skyColor(n) * pow(1.0 - nv, 4.0) * 0.22 * ao * (1.0 - lips);
+  diffuse += skyColor(n) * pow(1.0 - nv, 4.0) * 0.22 * ao * (1.0 - lips) * bare;
 
   outColor = vec4(present(albedo * diffuse + shine), 1.0);
 }
@@ -193,6 +206,7 @@ void main() {
 `;
 
 export const depthVertex = /* glsl */ `
+invariant gl_Position;
 ${deform}
 void main() {
   vec3 p = position;

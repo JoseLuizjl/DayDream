@@ -10,12 +10,14 @@ import type { HeadMesh, ModelMeta, Uniforms } from "../head";
 import { fill } from "../pass";
 import { screenVertex } from "../shaders/display";
 import {
-  frontFragment, frontVertex, guideFragment, guideVertex, hairFragment, hairVertex, layersFragment, lightFragment, poseFragment, POINTS_WIDTH,
+  CROSSING, frontFragment, frontVertex, guideFragment, guideVertex, hairFragment, hairVertex, layersFragment, lightFragment, poseFragment, POINTS_WIDTH,
 } from "../shaders/hair";
 
 export interface HairMeta {
   id: string;
   key: string;
+  /** Fewer strands, while an edit is in progress. */
+  draft: boolean;
   attach: "skin" | "guides" | "tie";
   strands: number;
   points: number;
@@ -23,8 +25,6 @@ export interface HairMeta {
   guidePoints: number;
 }
 
-/** Hairs crossed per drawn strand: fewer strands are drawn than people have. */
-const CROSSING = 1.6;
 /** Points of a group that is always drawn whole, such as brows. */
 const FEW = 20_000;
 const ATTACH = { skin: 0, guides: 1, tie: 2 } as const;
@@ -45,6 +45,15 @@ function target(like: DataTexture, type: typeof FloatType | typeof UnsignedByteT
 
 const floats = (t: DataTexture) => t.image.data as Float32Array;
 
+/** Copy triples into texels of four. */
+function widen(from: Float32Array, to: Float32Array) {
+  for (let i = 0, j = 0; i < from.length; i += 3, j += 4) {
+    to[j] = from[i];
+    to[j + 1] = from[i + 1];
+    to[j + 2] = from[i + 2];
+  }
+}
+
 /** One hair group on the GPU: posed by its guides, lit and drawn. */
 export class StrandMesh {
   readonly mesh: Mesh<InstancedBufferGeometry, ShaderMaterial>;
@@ -53,6 +62,8 @@ export class StrandMesh {
   readonly layers: Mesh<InstancedBufferGeometry, ShaderMaterial>;
   readonly guides: LineSegments<BufferGeometry, ShaderMaterial>;
   readonly meta: HairMeta;
+  /** Light that gets through to each vertex of the head; empty for sparse hair. */
+  shade: Uint8Array;
 
   private readonly rest: DataTexture;
   private readonly around: DataTexture;
@@ -67,23 +78,30 @@ export class StrandMesh {
   private readonly slots: Int32Array;
   private readonly bary: Float32Array;
   private readonly width: number;
+  private readonly full: ShaderMaterial;
+  /** Lights strand points instead of pixels. */
+  private readonly quick: ShaderMaterial;
   private readonly shadowGeometry: InstancedBufferGeometry;
+  /** Strands in use by the camera and the light, and how many are posed. */
+  private used = 0;
+  private ready = 0;
 
   constructor(bundle: Bundle<HairMeta>, model: Bundle<ModelMeta>, head: HeadMesh, lights: Uniforms) {
     const { meta } = bundle;
     this.meta = meta;
+    this.shade = bundle.u8("shade");
     const { strands, points } = meta;
     const total = strands * points;
 
     this.rest = data(total);
     const source = bundle.f32("points");
-    for (let i = 0; i < total; i++) floats(this.rest).set(source.subarray(i * 3, i * 3 + 3), i * 4);
+    widen(source, floats(this.rest));
     this.around = data(total, UnsignedByteType);
     (this.around.image.data as Uint8Array).set(bundle.u8("light"));
 
     const guides = bundle.f32("guides");
     this.guideRest = data(guides.length / 3);
-    for (let i = 0; i < guides.length / 3; i++) floats(this.guideRest).set(guides.subarray(i * 3, i * 3 + 3), i * 4);
+    widen(guides, floats(this.guideRest));
 
     const ids = bundle.u16("root");
     this.bary = bundle.f32("bary");
@@ -116,11 +134,14 @@ export class StrandMesh {
     const shape = { uPoints: { value: this.posed.texture }, uPer: { value: points }, uTaper: { value: 0 } };
     const material = (vertexShader: string, fragmentShader: string, uniforms: Uniforms, extra: object = {}) =>
       new ShaderMaterial({ glslVersion: GLSL3, vertexShader, fragmentShader, uniforms, side: DoubleSide, ...extra });
-    this.mesh = new Mesh(geometry, material(hairVertex, hairFragment, {
+    const look: Uniforms = {
       ...lights, ...shape, uThicken: { value: 1 }, uLit: { value: this.lit.texture }, uAround: { value: this.around },
       uAbsorption: { value: new Vector3() }, uGray: { value: 0 }, uVariation: { value: 0 }, uRootShade: { value: 0 }, uTipFade: { value: 0 },
       uRough: { value: 0.3 }, uAzimuth: { value: 0.35 }, uTilt: { value: 0 }, uWet: { value: 0 }, uCrossing: { value: CROSSING }, uSparse: { value: 0 },
-    }));
+    };
+    this.full = material(hairVertex, hairFragment, look);
+    this.quick = material(hairVertex, hairFragment, look, { defines: { QUICK: "" } });
+    this.mesh = new Mesh(geometry, this.full);
     const fromLight = { ...shape, uPixel: lights.uShadowPixel, uThicken: { value: 1 } };
     this.front = new Mesh(this.shadowGeometry, material(frontVertex, frontFragment, fromLight));
     this.layers = new Mesh(this.shadowGeometry, material(frontVertex, layersFragment, { ...fromLight, uFront: lights.uHairFront, uWeight: { value: 1 } }, {
@@ -174,12 +195,17 @@ export class StrandMesh {
     return this.meta.attach === "skin" || this.poser.uniforms.uPose.value !== null;
   }
 
+  private get rows(): number {
+    return Math.ceil((this.used * this.meta.points) / POINTS_WIDTH);
+  }
+
   pose(gl: WebGLRenderer) {
-    fill(gl, this.poser, this.posed);
+    fill(gl, this.poser, this.posed, this.rows);
+    this.ready = this.used;
   }
 
   light(gl: WebGLRenderer) {
-    fill(gl, this.lighter, this.lit);
+    fill(gl, this.lighter, this.lit, this.rows);
   }
 
   setLook(group: HairGroup, look: HairLook) {
@@ -202,21 +228,33 @@ export class StrandMesh {
 
   /**
    * Draw as many strands as can be told apart when a pixel at the head is
-   * `pixel` meters wide, and widen them to keep the coverage.
+   * `pixel` meters wide, and widen them to keep the coverage. Sparse hairs
+   * always can. `effort` draws only a share of those, a little less dense.
+   * Returns whether more strands need a pose.
    */
-  setDetail(pixel: number, most: number, shadows: number) {
+  setDetail(pixel: number, most: number, shadows: number, effort: number): boolean {
     const { strands, points } = this.meta;
-    const share = strands * points < FEW ? 1 : Math.min(most, Math.max(0.08, (1.2 * this.width) / pixel));
-    this.mesh.geometry.instanceCount = Math.ceil(strands * share);
-    this.mesh.material.uniforms.uThicken.value = 1 / share;
-    const cast = Math.min(1, shadows);
-    this.shadowGeometry.instanceCount = Math.ceil(this.meta.strands * cast);
+    const few = strands * points < FEW;
+    const apart = few ? 1 : Math.max(0.08, Math.min(most, this.shade.length ? (1.2 * this.width) / pixel : 1));
+    const share = few ? 1 : apart * effort;
+    const cast = few ? 1 : Math.min(1, shadows * effort);
+    const [drawn, casting] = [Math.ceil(strands * share), Math.ceil(strands * cast)];
+    this.mesh.geometry.instanceCount = drawn;
+    this.mesh.material.uniforms.uThicken.value = few ? 1 : 1 / (apart * effort ** 0.7);
+    this.shadowGeometry.instanceCount = casting;
     this.layers.material.uniforms.uWeight.value = 1 / cast;
+    this.used = Math.max(drawn, casting);
+    return this.used > this.ready;
+  }
+
+  /** Light per strand point while the picture keeps changing. */
+  setQuick(on: boolean) {
+    this.mesh.material = on ? this.quick : this.full;
   }
 
   dispose() {
     for (const g of [this.mesh.geometry, this.shadowGeometry, this.guides.geometry]) g.dispose();
-    for (const m of [this.mesh.material, this.front.material, this.layers.material, this.guides.material, this.poser, this.lighter]) m.dispose();
+    for (const m of [this.full, this.quick, this.front.material, this.layers.material, this.guides.material, this.poser, this.lighter]) m.dispose();
     for (const t of [this.rest, this.around, this.strand, this.roots, this.guideRest, this.posed, this.lit]) t.dispose();
   }
 }

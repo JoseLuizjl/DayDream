@@ -2,7 +2,7 @@ import {
   AddEquation, ClampToEdgeWrapping, Color, CustomBlending, DepthTexture, GLSL3, HalfFloatType, LinearFilter, LinearMipmapLinearFilter,
   LinearSRGBColorSpace, Matrix4, Mesh, NearestFilter, NoColorSpace, NoToneMapping, OneMinusSrcAlphaFactor, OrthographicCamera, RepeatWrapping, Scene,
   ShaderMaterial, SRGBColorSpace, SrcAlphaFactor, Texture, UnsignedByteType, UnsignedIntType, Vector3, WebGLRenderer, WebGLRenderTarget,
-  type PerspectiveCamera,
+  type Object3D, type PerspectiveCamera,
 } from "three";
 import type { Lighting } from "../backend/types";
 import type { Uniforms } from "./head";
@@ -109,9 +109,10 @@ export class Renderer {
     const shown = (r: number, g: number, b: number) => new Vector3(undisplayed(r), undisplayed(g), undisplayed(b));
     const backdrop = new Mesh(TRIANGLE, screen(backdropFragment, {
       uCenter: { value: shown(0.235, 0.236, 0.243) }, uEdge: { value: shown(0.094, 0.095, 0.1) },
-    }));
+    }, { depthTest: true }));
     backdrop.frustumCulled = false;
-    backdrop.renderOrder = -10;
+    // At the far plane and last, to fill only what is left open.
+    backdrop.renderOrder = 10;
     this.scene.add(backdrop);
   }
 
@@ -171,6 +172,11 @@ export class Renderer {
     this.shadowDirty = true;
   }
 
+  /** Compile the shaders of an object that is about to be drawn. */
+  prepare(object: Object3D) {
+    this.gl.compile(object, this.shadowCamera, this.scene);
+  }
+
   invalidateShadow() {
     this.shadowDirty = true;
   }
@@ -216,9 +222,10 @@ export class Renderer {
     return 1 / (camera.projectionMatrix.elements[5] * height);
   }
 
-  /** Draw image `index` of a still view into the running average. */
-  private accumulate(camera: PerspectiveCamera, index: number, frame: WebGLRenderTarget, sum: WebGLRenderTarget) {
+  /** Draw image `index` of a view. */
+  private draw(camera: PerspectiveCamera, index: number, frame: WebGLRenderTarget, taps: number) {
     this.updateShadow();
+    this.lights.uShadowTaps.value = this.castsShadow ? taps : 0;
     const { width, height } = frame;
     this.lights.uPixel.value = this.pixelAngle(camera, height);
     this.lights.uNoise.value = index % 64;
@@ -229,15 +236,24 @@ export class Renderer {
     this.gl.render(this.scene, camera);
     this.gl.setRenderTarget(null);
     camera.clearViewOffset();
+  }
+
+  /** Add image `index` of a still view to the running average. */
+  private accumulate(camera: PerspectiveCamera, index: number, frame: WebGLRenderTarget, sum: WebGLRenderTarget) {
+    this.draw(camera, index, frame, this.taps);
     this.average.uniforms.uImage.value = frame.texture;
     this.average.uniforms.uShare.value = 1 / (index + 1);
     fill(this.gl, this.average, sum);
   }
 
-  /** Draw to the window. Each further `index` refines the same view. */
-  render(camera: PerspectiveCamera, index: number) {
-    this.accumulate(camera, index, this.frame, this.sum);
-    this.display.uniforms.uImage.value = this.sum.texture;
+  /**
+   * Draw to the window. Each further `index` refines the same view; a moving
+   * view is a single image with coarser shadows.
+   */
+  render(camera: PerspectiveCamera, index: number, moving: boolean) {
+    if (moving) this.draw(camera, 0, this.frame, this.taps / 2);
+    else this.accumulate(camera, index, this.frame, this.sum);
+    this.display.uniforms.uImage.value = (moving ? this.frame : this.sum).texture;
     fill(this.gl, this.display, null);
   }
 

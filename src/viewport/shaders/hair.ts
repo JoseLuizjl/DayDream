@@ -1,8 +1,10 @@
-import { lighting, SHADOW_DEPTH } from "./lighting";
+import { lamps, lighting, pixel, SHADOW_DEPTH } from "./lighting";
 
 export const POINTS_WIDTH = 2048;
 /** Largest optical depth in the packed light data; `light.rs` has the same. */
 export const DEPTH = 12;
+/** Hairs crossed per drawn strand: fewer strands are drawn than people have. `light.rs` has the same. */
+export const CROSSING = 1.6;
 
 const fetch = /* glsl */ `
 ivec2 cell(int k) { return ivec2(k % ${POINTS_WIDTH}, k / ${POINTS_WIDTH}); }
@@ -113,38 +115,14 @@ Fiber fiber() {
   bool parallel = projectionMatrix[3][3] == 1.0;
   vec3 v = parallel ? vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]) : normalize(cameraPosition - p);
   float pixel = uPixel * (parallel ? 1.0 : -(viewMatrix * vec4(p, 1.0)).z);
-  float width = 0.5 * aWidth * uThicken * max(1.0 - uTaper * f.s * f.s, 0.08);
+  // Much wider hairs would show their blunt ends along the hairline.
+  float thicken = mix(min(uThicken, 1.6), uThicken, smoothstep(0.0, 0.15, f.s));
+  float width = 0.5 * aWidth * thicken * max(1.0 - uTaper * f.s * f.s, 0.08);
   float drawn = max(width, pixel * 0.85);
   f.share = width / drawn;
   f.pixels = drawn / pixel;
   f.at = p + normalize(cross(f.along, v) + vec3(1e-7)) * position.y * drawn;
   return f;
-}
-`;
-
-export const hairVertex = /* glsl */ `
-${ribbon}
-uniform highp sampler2D uLit;
-uniform sampler2D uAround;
-in vec4 aTint;
-out vec3 vWorld;
-out vec3 vAlong;
-out vec4 vStrand;
-out vec2 vKey;
-out vec4 vAround;
-flat out vec4 vTint;
-void main() {
-  Fiber f = fiber();
-  ivec2 k = cell(gl_InstanceID * uPer + int(position.x));
-  vec2 lit = texelFetch(uLit, k, 0).rg;
-  vKey = vec2(lit.r, lit.g * lit.g * ${DEPTH.toFixed(1)});
-  vec4 around = texelFetch(uAround, k, 0);
-  vAround = vec4(around.x, around.yzw * 2.0 - 1.0 - 1.0 / 255.0) * ${DEPTH.toFixed(1)};
-  vWorld = f.at;
-  vAlong = f.along;
-  vStrand = vec4(f.s, position.y, f.share, f.pixels);
-  vTint = aTint;
-  gl_Position = projectionMatrix * viewMatrix * vec4(f.at, 1.0);
 }
 `;
 
@@ -155,9 +133,8 @@ void main() {
  * approximation of Zinke et al. 2008. Light sources widen every lobe by their
  * own size.
  */
-export const hairFragment = /* glsl */ `
-precision highp float;
-${lighting}
+const shading = /* glsl */ `
+${lamps}
 uniform vec3 uAbsorption;
 uniform float uGray;
 uniform float uVariation;
@@ -169,13 +146,6 @@ uniform float uTilt;
 uniform float uWet;
 uniform float uCrossing;
 uniform float uSparse;
-in vec3 vWorld;
-in vec3 vAlong;
-in vec4 vStrand;
-in vec2 vKey;
-in vec4 vAround;
-flat in vec4 vTint;
-out vec4 outColor;
 
 const float PI = 3.14159265;
 
@@ -194,8 +164,7 @@ float fresnel(float c) {
   return 0.0465 + 0.9535 * pow(1.0 - clamp(c, 0.0, 1.0), 5.0);
 }
 
-struct Fiber {
-  vec3 absorb;
+struct Medium {
   /** Share of light a hair passes on, forwards and backwards. */
   vec3 front;
   vec3 back;
@@ -203,9 +172,8 @@ struct Fiber {
   vec3 depths;
 };
 
-Fiber measure(vec3 absorb, float cosD) {
-  Fiber f;
-  f.absorb = absorb;
+Medium measure(vec3 absorb, float cosD) {
+  Medium f;
   float graze = pow(1.0 - cosD, 5.0);
   vec3 through = exp(-1.85 * absorb / max(cosD, 0.35));
   f.front = mix(0.045 + 0.835 * through, vec3(0.5), graze);
@@ -228,7 +196,7 @@ vec3 scatter(vec3 t, vec3 v, vec3 l, vec3 absorb, float ahead, float lambda, flo
   float cosPhi = dot(lp, vp) * inversesqrt(dot(lp, lp) * dot(vp, vp) + 1e-5);
   float halfPhi = sqrt(clamp(0.5 + 0.5 * cosPhi, 0.0, 1.0));
 
-  Fiber f = measure(absorb, cosD);
+  Medium f = measure(absorb, cosD);
   float direct = exp(-ahead);
   vec3 passed = 0.8 * pow(f.front, vec3(ahead)) * (1.0 - direct);
   float spread = min(ahead, 6.0) * 0.045 * (1.0 - direct);
@@ -260,46 +228,111 @@ vec3 scatter(vec3 t, vec3 v, vec3 l, vec3 absorb, float ahead, float lambda, flo
   return (direct + passed) * PI * cosL * (s + returned);
 }
 
+/** Light from one point of a hair, s of the way along it. key and cover count the hairs in front. */
+vec3 hairLight(vec3 at, vec3 along, float s, vec2 key, vec4 cover, vec4 tint) {
+  vec3 t = normalize(along);
+  vec3 v = normalize(cameraPosition - at);
+
+  // Pigment differs between hairs and along each of them.
+  float pigment = exp(1.5 * uVariation * (tint.x - 0.5));
+  pigment *= max(1.0 + uRootShade * (1.0 - 1.6 * s), 0.1) * (1.0 - 0.75 * uTipFade * s * s);
+  vec3 absorb = tint.y < uGray ? vec3(0.012, 0.014, 0.020) * (0.6 + tint.x) : uAbsorption * pigment;
+
+  float rough = mix(0.10 + 0.62 * uRough, 0.09, 0.75 * uWet) * (0.85 + 0.3 * tint.z);
+  float around = mix(uAzimuth, 0.2, 0.6 * uWet);
+  // Cuticle scales never line up perfectly.
+  t = normalize(t + v * ((tint.z - 0.5) * 0.10));
+
+  vec3 c = vec3(0.0);
+  for (int i = 0; i < uLightCount; i++) {
+    float ahead = i == 0 && uShadowTaps > 0 ? key.y : max(cover.x + dot(cover.yzw, uLightDir[i]), 0.0);
+    float open = i == 0 && uShadowTaps > 0 ? key.x : 1.0;
+    c += uLightColor[i] * open * scatter(t, v, uLightDir[i], absorb, ahead * uCrossing, uLightSharp[i], rough, around);
+  }
+
+  // The sky lights hair from everywhere that is not covered by more hair.
+  Medium f = measure(absorb, 0.9);
+  vec3 facing = normalize(v - t * dot(v, t) + 1e-5);
+  vec3 up = normalize(facing + 0.7 * (uUp - t * dot(uUp, t)));
+  float above = max(cover.x + 0.6 * dot(cover.yzw, up), 0.0) * uCrossing;
+  float bare = exp(-0.8 * above);
+  vec3 reach = bare + 0.8 * pow(f.front, vec3(above)) * (1.0 - bare);
+  c += skyColor(up) * reach * (f.depths * (0.95 - 0.4 * uWet) * mix(1.0, 0.5, uSparse) + f.back * 0.55);
+  c += skyColor(-facing) * f.front * f.front * 0.18 * exp(-max(cover.x + dot(cover.yzw, -facing), 0.0) * uCrossing);
+  return c;
+}
+`;
+
+/**
+ * With QUICK, light is computed per strand point instead of per pixel. Many
+ * hairs overlap in every pixel, so that is far less work while hair moves.
+ */
+export const hairVertex = /* glsl */ `
+${ribbon}
+uniform highp sampler2D uLit;
+uniform sampler2D uAround;
+in vec4 aTint;
+out vec4 vStrand;
+flat out vec4 vTint;
+#ifdef QUICK
+${shading}
+out vec3 vColor;
+#else
+out vec3 vWorld;
+out vec3 vAlong;
+out vec2 vKey;
+out vec4 vCover;
+#endif
+void main() {
+  Fiber f = fiber();
+  ivec2 k = cell(gl_InstanceID * uPer + int(position.x));
+  vec2 lit = texelFetch(uLit, k, 0).rg;
+  vec2 key = vec2(lit.r, lit.g * lit.g * ${DEPTH.toFixed(1)});
+  vec4 around = texelFetch(uAround, k, 0);
+  vec4 cover = vec4(around.x, around.yzw * 2.0 - 1.0 - 1.0 / 255.0) * ${DEPTH.toFixed(1)};
+  vStrand = vec4(f.s, position.y, f.share, f.pixels);
+  vTint = aTint;
+#ifdef QUICK
+  vColor = hairLight(f.at, f.along, f.s, key, cover, aTint);
+#else
+  vWorld = f.at;
+  vAlong = f.along;
+  vKey = key;
+  vCover = cover;
+#endif
+  gl_Position = projectionMatrix * viewMatrix * vec4(f.at, 1.0);
+}
+`;
+
+export const hairFragment = /* glsl */ `
+precision highp float;
+${pixel}
+in vec4 vStrand;
+flat in vec4 vTint;
+#ifdef QUICK
+in vec3 vColor;
+#else
+${shading}
+in vec3 vWorld;
+in vec3 vAlong;
+in vec2 vKey;
+in vec4 vCover;
+#endif
+out vec4 outColor;
+
 void main() {
   // Thin hairs cover a pixel by chance, each with its own pattern. Covering
   // samples by alpha would put every thin hair on the same ones, and ten of
   // them would hide no more than one.
   if (fract(pixelNoise() + dot(vTint.xyz, vec3(157.59, 192.49, 145.31))) >= vStrand.z) discard;
-  vec3 t = normalize(vAlong);
-  vec3 v = normalize(cameraPosition - vWorld);
-  float s = vStrand.x;
-
-  // Pigment differs between hairs and along each of them.
-  float pigment = exp(1.5 * uVariation * (vTint.x - 0.5));
-  pigment *= max(1.0 + uRootShade * (1.0 - 1.6 * s), 0.1) * (1.0 - 0.75 * uTipFade * s * s);
-  vec3 absorb = vTint.y < uGray ? vec3(0.012, 0.014, 0.020) * (0.6 + vTint.x) : uAbsorption * pigment;
-
-  float rough = mix(0.10 + 0.62 * uRough, 0.09, 0.75 * uWet) * (0.85 + 0.3 * vTint.z);
-  float around = mix(uAzimuth, 0.2, 0.6 * uWet);
-  // Cuticle scales never line up perfectly.
-  t = normalize(t + v * ((vTint.z - 0.5) * 0.10));
-
-  vec3 c = vec3(0.0);
-  for (int i = 0; i < uLightCount; i++) {
-    float ahead = i == 0 && uShadowTaps > 0 ? vKey.y : max(vAround.x + dot(vAround.yzw, uLightDir[i]), 0.0);
-    float open = i == 0 && uShadowTaps > 0 ? vKey.x : 1.0;
-    c += uLightColor[i] * open * scatter(t, v, uLightDir[i], absorb, ahead * uCrossing, uLightSharp[i], rough, around);
-  }
-
-  // The sky lights hair from everywhere that is not covered by more hair.
-  Fiber f = measure(absorb, 0.9);
-  vec3 facing = normalize(v - t * dot(v, t) + 1e-5);
-  vec3 up = normalize(facing + 0.7 * (uUp - t * dot(uUp, t)));
-  float cover = max(vAround.x + 0.6 * dot(vAround.yzw, up), 0.0) * uCrossing;
-  float bare = exp(-0.8 * cover);
-  vec3 reach = bare + 0.8 * pow(f.front, vec3(cover)) * (1.0 - bare);
-  c += skyColor(up) * reach * (f.depths * (0.95 - 0.4 * uWet) * mix(1.0, 0.5, uSparse) + f.back * 0.55);
-  c += skyColor(-facing) * f.front * f.front * 0.18 * exp(-max(vAround.x + dot(vAround.yzw, -facing), 0.0) * uCrossing);
-
+#ifdef QUICK
+  vec3 c = vColor;
+#else
+  vec3 c = hairLight(vWorld, vAlong, vStrand.x, vKey, vCover, vTint);
+#endif
   // Hairs several pixels wide show that they are round.
   float round_ = sqrt(max(1.0 - vStrand.y * vStrand.y, 0.0));
   c *= mix(1.0, 0.45 + 0.72 * round_, smoothstep(1.6, 4.0, vStrand.w));
-
   outColor = vec4(present(c), 1.0);
 }
 `;

@@ -8,9 +8,13 @@ const mesh = new Mesh<BufferGeometry, ShaderMaterial>(TRIANGLE);
 mesh.frustumCulled = false;
 scene.add(mesh);
 
-/** Run a fragment shader over a whole target, or over the window. */
-export function fill(gl: WebGLRenderer, material: ShaderMaterial, target: WebGLRenderTarget | null) {
+/** Run a fragment shader over a target or its first rows, or over the window. */
+export function fill(gl: WebGLRenderer, material: ShaderMaterial, target: WebGLRenderTarget | null, rows?: number) {
   mesh.material = material;
+  if (target) {
+    target.scissorTest = rows !== undefined;
+    if (rows !== undefined) target.scissor.set(0, 0, target.width, rows);
+  }
   gl.setRenderTarget(target);
   gl.render(scene, camera);
   gl.setRenderTarget(null);

@@ -74,7 +74,7 @@ input.scrub-input { height: 20px; padding: 0 6px; font: 11px/18px var(--mono); t
 .menu-heading:first-child { border-top: 0; }
 kbd { font: 10px var(--mono); color: var(--faint); }
 
-.groups { display: flex; flex-direction: column; gap: 1px; margin-bottom: 4px; list-style: none; }
+.groups { display: flex; flex-direction: column; gap: 1px; margin: 0 0 4px; padding: 0; list-style: none; }
 .groups li { display: flex; align-items: center; border-radius: 3px; }
 .groups li[data-selected="true"] { background: var(--copper-dim); }
 .group-name { flex: 1; justify-content: space-between; min-width: 0; height: 24px; background: none; }

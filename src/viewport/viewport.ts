@@ -18,8 +18,13 @@ export interface FrameStats {
   p95: number;
   width: number;
   height: number;
+  /** Share of the hair that was drawn, 0 to 1. */
+  effort: number;
 }
 
+/** Frame times in ms above which hair is thinned out, and below which it comes back. */
+const SLOW = 26;
+const FAST = 19;
 /** Images averaged while nothing moves. */
 const STILL_IMAGES = { high: 24, low: 8 } as const;
 /** Images averaged for a capture, and for one of film quality. */
@@ -46,6 +51,15 @@ export class Viewport {
   private frame = 0;
   /** Images averaged so far of what is on screen. */
   private images = 0;
+  /** Share of the hair drawn while the picture changes on every frame. */
+  private effort = 1;
+  /** Do not try a higher effort before this time. */
+  private patience = 0;
+  private lastTick = 0;
+  /** Frames in a row that showed something new, and when the last one did. */
+  private streak = 0;
+  private changed = 0;
+  private resting = true;
   /** A capture uses the shadow maps and strand poses of the scene. */
   private capturing = false;
   private width = 1;
@@ -235,6 +249,7 @@ export class Viewport {
   /** Something changed: start a new image. */
   invalidate() {
     this.images = 0;
+    this.changed = performance.now();
     this.schedule();
   }
 
@@ -249,9 +264,34 @@ export class Viewport {
     const easing = this.ease(now);
     if (gliding || easing) this.images = 0;
     this.hair.tick(now);
+    this.pace(now, gliding || easing || this.hair.simulating);
     this.draw(now);
-    if (gliding || easing || this.hair.simulating) this.schedule();
-    else if (this.images < STILL_IMAGES[this.quality]) this.schedule();
+    if (!this.resting || this.images < STILL_IMAGES[this.quality]) this.schedule();
+  }
+
+  /**
+   * Draw less hair while frames take too long. A single change is drawn in
+   * full, and the full picture returns soon after things come to rest.
+   */
+  private pace(now: number, moving: boolean) {
+    this.streak = this.images === 0 ? this.streak + 1 : now - this.changed < 180 ? this.streak : 0;
+    const resting = !moving && this.streak < 3;
+    if (resting && !this.resting) this.images = 0;
+    this.resting = resting;
+    if (!resting) this.adapt(now);
+    this.lastTick = now;
+  }
+
+  private adapt(now: number) {
+    const gap = now - this.lastTick;
+    // Longer gaps are pauses, not slow frames.
+    if (gap > 400) return;
+    if (gap > SLOW) {
+      this.effort = Math.max(0.35, this.effort * Math.max(0.7, 20 / gap));
+      this.patience = now + 1500;
+    } else if (gap < FAST && now > this.patience) {
+      this.effort = Math.min(1, this.effort * 1.05);
+    }
   }
 
   private ease(now: number): boolean {
@@ -268,8 +308,8 @@ export class Viewport {
 
   private draw(now: number) {
     if (!this.snapshot) return;
-    this.poseHair(this.renderer.canvas.height, this.camera);
-    this.renderer.render(this.camera.three, this.images++);
+    this.poseHair(this.renderer.canvas.height, this.camera, 1, !this.resting);
+    this.renderer.render(this.camera.three, this.images++, !this.resting);
     this.redrawOverlay();
     this.onStats({ ms: performance.now() - now });
   }
@@ -281,9 +321,9 @@ export class Viewport {
     drawOverlay(g, this.camera.three, this.overlay, this.width, this.height);
   }
 
-  private poseHair(height: number, camera: OrbitCamera, share = 1) {
+  private poseHair(height: number, camera: OrbitCamera, boost: number, moving: boolean) {
     const distance = camera.three.position.distanceTo(HairStage.center);
-    this.hair.update(2 * distance * this.renderer.pixelAngle(camera.three, height), share);
+    this.hair.update(2 * distance * this.renderer.pixelAngle(camera.three, height), boost, moving, moving ? this.effort : 1);
   }
 
   /**
@@ -314,7 +354,7 @@ export class Viewport {
     camera.apply(width / height);
     camera.placement.copy(this.hair.placement);
     camera.apply();
-    this.poseHair(height * 2, camera, film ? 4 : 2);
+    this.poseHair(height * 2, camera, film ? 4 : 2, false);
     const pixels = await this.renderer.capture(camera.three, width, height, film ? FILM_IMAGES : CAPTURE_IMAGES, film);
     const markers = rig ? this.markers() : null;
     return encodePng(pixels, width, height, (g) => {
@@ -327,6 +367,8 @@ export class Viewport {
     const start = { ...this.camera.state };
     const gl = this.renderer.gl.getContext();
     const times: number[] = [];
+    let effort = 0;
+    this.resting = false;
     const pixel = new Uint8Array(4);
     const begun = performance.now();
     let last = await new Promise<number>(requestAnimationFrame);
@@ -336,6 +378,9 @@ export class Viewport {
       this.camera.apply();
       this.images = 0;
       this.hair.tick(now);
+      this.lastTick = last;
+      this.adapt(now);
+      effort += this.effort;
       this.draw(now);
       // Reading a pixel waits for the GPU, so slow frames are not hidden.
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
@@ -347,6 +392,6 @@ export class Viewport {
     const sorted = times.slice(1).sort((a, b) => a - b);
     const total = sorted.reduce((a, b) => a + b, 0);
     const { width, height } = this.renderer.canvas;
-    return { frames: sorted.length, fps: (sorted.length * 1000) / total, median: sorted[sorted.length >> 1], p95: sorted[Math.floor(sorted.length * 0.95)], width, height };
+    return { frames: sorted.length, fps: (sorted.length * 1000) / total, median: sorted[sorted.length >> 1], p95: sorted[Math.floor(sorted.length * 0.95)], width, height, effort: effort / times.length };
   }
 }

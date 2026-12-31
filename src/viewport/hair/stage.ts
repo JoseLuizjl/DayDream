@@ -87,6 +87,7 @@ export class HairStage {
       mesh.front.visible = mesh.layers.visible = on && (g.area === "scalp" || g.area === "beard" || g.area === "mustache" || g.area === "pelt");
       mesh.guides.visible = this.showGuides === g.id && mesh.posable && g.attach !== "skin";
     });
+    this.head.setShades([...this.meshes.values()].filter((m) => m.mesh.visible && m.shade.length).map((m) => m.shade));
     this.renderer.invalidateShadow();
   }
 
@@ -96,11 +97,17 @@ export class HairStage {
       const failed = new Set<string>();
       for (;;) {
         const s = this.snapshot;
-        const next = s?.document.hair.findIndex((g, i) => g.visible && !failed.has(g.id + s.hair[i].key) && this.meshes.get(g.id)?.meta.key !== s.hair[i].key) ?? -1;
+        // An agent may keep an edit open for long; only the pointer needs drafts.
+        const draft = s?.status.editing != null && s.status.editor === "interface";
+        const old = (id: string, key: string) => {
+          const have = this.meshes.get(id)?.meta;
+          return have?.key !== key || (have.draft && !draft);
+        };
+        const next = s?.document.hair.findIndex((g, i) => g.visible && !failed.has(g.id + s.hair[i].key) && old(g.id, s.hair[i].key)) ?? -1;
         if (!s || next < 0) break;
         const { id } = s.document.hair[next];
         try {
-          const bundle = new Bundle<HairMeta>(await api.hair(id));
+          const bundle = new Bundle<HairMeta>(await api.hair(id, draft));
           this.replace(id, bundle);
         } catch (e) {
           failed.add(id + s.hair[next].key);
@@ -116,9 +123,16 @@ export class HairStage {
     if (!this.snapshot?.document.hair.some((g) => g.id === id)) return;
     const mesh = new StrandMesh(bundle, this.model, this.head, this.renderer.lights);
     const old = this.meshes.get(id);
-    if (old) this.drop(old);
+    // Drafts leave the shade on the skin as it was.
+    if (bundle.meta.draft && old) mesh.shade = old.shade;
     this.meshes.set(id, mesh);
     this.renderer.scene.add(mesh.mesh, mesh.guides);
+    // Neither the first motion nor a replaced group should wait for shaders.
+    for (const quick of [true, false]) {
+      mesh.setQuick(quick);
+      this.renderer.prepare(mesh.mesh);
+    }
+    if (old) this.drop(old);
     this.renderer.hairFront.add(mesh.front);
     this.renderer.hairLayers.add(mesh.layers);
     mesh.follow(this.weights, this.closed);
@@ -196,9 +210,17 @@ export class HairStage {
     return this.snapshot?.view.hair.simulate ?? false;
   }
 
-  /** Pose strands on the GPU. Returns whether anything moved. */
-  update(pixel: number, share = 1): boolean {
-    for (const mesh of this.meshes.values()) mesh.setDetail(pixel, Math.min(1, this.detail.strands * share), Math.min(1, this.detail.shadows * share));
+  /**
+   * Pose strands on the GPU. Captures ask for more strands than the window
+   * with `boost`. `moving` trades detail for speed, and `effort` below 1
+   * leaves some strands out.
+   */
+  update(pixel: number, boost: number, moving: boolean, effort: number): boolean {
+    for (const mesh of this.meshes.values()) {
+      mesh.setQuick(moving);
+      const more = mesh.setDetail(pixel, Math.min(1, this.detail.strands * boost), Math.min(1, this.detail.shadows * boost), effort);
+      this.dirty ||= more && mesh.posable;
+    }
     if (!this.dirty) return false;
     this.dirty = false;
     for (const mesh of this.meshes.values()) if (mesh.posable) mesh.pose(this.renderer.gl);

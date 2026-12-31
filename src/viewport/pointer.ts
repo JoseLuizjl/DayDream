@@ -14,7 +14,23 @@ const DRAGGED: ReadonlySet<string> = new Set<Tool>(["grab", "hair:comb", "hair:p
 type Gesture =
   | { kind: "orbit" | "pan"; x: number; y: number }
   | { kind: "handle"; from: Vector3; x: number; y: number }
-  | { kind: "stroke"; x: number; y: number; last: number; timer: number; move: (ray: Ray, frames: number) => Promise<ArrayBuffer> };
+  | Stroke;
+
+interface Stroke {
+  kind: "stroke";
+  x: number;
+  y: number;
+  /** Time up to which the brush has acted. */
+  last: number;
+  released: number;
+  timer: number;
+  dabs: number;
+  /** The core has not started this stroke, or found nothing to edit. */
+  idle: boolean;
+  move: (ray: Ray, frames: number) => Promise<ArrayBuffer>;
+}
+
+const NOTHING = () => Promise.resolve(new ArrayBuffer(0));
 
 function brush(): Brush {
   const s = get();
@@ -62,19 +78,25 @@ export function attachPointer(surface: HTMLElement): () => void {
     picking = false;
   };
 
-  const stroke = (g: Extract<Gesture, { kind: "stroke" }>) => {
+  const stroke = (g: Stroke) => {
     const view = currentViewport();
     if (!view) return;
-    const now = performance.now();
-    const frames = (now - g.last) / (1000 / 60);
-    g.last = now;
-    void send(() => g.move(view.rayAt(g.x, g.y), frames), "live", false);
+    g.dabs++;
+    void send(() => {
+      if (g.idle) return NOTHING();
+      // Measured here because a waiting dab may stand for several.
+      const now = Math.min(performance.now(), g.released);
+      const frames = (now - g.last) / (1000 / 60);
+      g.last = now;
+      return g.move(view.rayAt(g.x, g.y), frames);
+    }, "live", false);
   };
 
-  const startStroke = (x: number, y: number, move: Extract<Gesture, { kind: "stroke" }>["move"]) => {
-    const g: Extract<Gesture, { kind: "stroke" }> = { kind: "stroke", x, y, last: performance.now(), timer: 0, move };
+  const startStroke = (x: number, y: number, move: Stroke["move"]): Stroke => {
+    const g: Stroke = { kind: "stroke", x, y, last: performance.now(), released: Infinity, timer: 0, dabs: 0, idle: false, move };
     if (!DRAGGED.has(get().tool)) g.timer = window.setInterval(() => stroke(g), 1000 / 60);
     gesture = g;
+    return g;
   };
 
   const down = async (e: PointerEvent) => {
@@ -125,18 +147,19 @@ export function attachPointer(surface: HTMLElement): () => void {
     if (groom && group) {
       const chosen = groomBrush(groom, e.shiftKey);
       const ray = view.rayAt(x, y);
-      let hit: Vec3 | null = null;
+      // Moves wait in the queue behind the start, so a quick stroke counts
+      // even when it is over before the core has answered.
+      const g = startStroke(x, y, api.moveGroom);
+      g.idle = true;
       await send(async () => {
-        hit = await api.beginGroom(group.id, chosen, ray);
+        g.idle = (await api.beginGroom(group.id, chosen, ray)) === null;
         return new ArrayBuffer(0);
       });
-      if (hit) {
-        // Released while the core was still starting the stroke.
-        if (press !== mine) return void send(() => api.endEdit(true));
-        startStroke(x, y, api.moveGroom);
-        return;
-      }
+      if (!g.idle) return;
+      clearInterval(g.timer);
       if (press !== mine) return;
+      gesture = { kind: "orbit", x: g.x, y: g.y };
+      return;
     }
     gesture = { kind: "orbit", x, y };
   };
@@ -183,10 +206,14 @@ export function attachPointer(surface: HTMLElement): () => void {
     const ended = gesture;
     gesture = null;
     if (!ended || !view) return;
-    if (ended.kind === "stroke") clearInterval(ended.timer);
+    if (ended.kind === "stroke") {
+      clearInterval(ended.timer);
+      ended.released = performance.now();
+      if (ended.timer && !ended.dabs) stroke(ended);
+    }
     if (ended.kind === "handle" || ended.kind === "stroke") {
       view.overlay.active = null;
-      void send(() => api.endEdit(true));
+      void send(() => (ended.kind === "stroke" && ended.idle ? NOTHING() : api.endEdit(true)));
       const [x, y] = at(e);
       if (ended.kind === "stroke" && isBrush(get().tool)) void hover(x, y);
     }

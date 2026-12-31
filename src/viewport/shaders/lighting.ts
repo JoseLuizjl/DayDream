@@ -3,6 +3,42 @@ export const MAX_LIGHTS = 4;
 /** Meters covered by the depth range of the key light's shadow camera. */
 export const SHADOW_DEPTH = 1.55;
 
+/** Lights and sky; also usable in vertex shaders. */
+export const lamps = /* glsl */ `
+uniform int uLightCount;
+uniform vec3 uLightDir[${MAX_LIGHTS}];
+uniform vec3 uLightColor[${MAX_LIGHTS}];
+uniform float uLightSharp[${MAX_LIGHTS}];
+uniform vec3 uSky;
+uniform vec3 uGround;
+uniform vec3 uUp;
+uniform int uShadowTaps;
+
+vec3 skyColor(vec3 d) {
+  return mix(uGround, uSky, smoothstep(-0.9, 0.9, dot(d, uUp)));
+}
+`;
+
+/** Noise and output of a fragment. */
+export const pixel = /* glsl */ `
+uniform float uExposure;
+uniform float uNoise;
+
+/** Interleaved gradient noise that changes with every accumulated image. */
+float pixelNoise() {
+  return fract(52.9829189 * fract(dot(gl_FragCoord.xy + uNoise * 5.588238, vec2(0.06711056, 0.00583715))));
+}
+
+/**
+ * Exposed radiance squeezed into 0..1, so that averaging samples does not let
+ * single bright ones win. The display pass undoes it before tone mapping.
+ */
+vec3 present(vec3 c) {
+  c = max(c * uExposure, 0.0);
+  return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+`;
+
 /**
  * Lights are spherical Gaussian lobes, so softboxes of any size have closed
  * form diffuse and specular responses and no environment map is needed.
@@ -14,22 +50,14 @@ export const SHADOW_DEPTH = 1.55;
  * behind the first hair seen from the light count the hairs in between.
  */
 export const lighting = /* glsl */ `
-uniform int uLightCount;
-uniform vec3 uLightDir[${MAX_LIGHTS}];
-uniform vec3 uLightColor[${MAX_LIGHTS}];
-uniform float uLightSharp[${MAX_LIGHTS}];
-uniform vec3 uSky;
-uniform vec3 uGround;
-uniform vec3 uUp;
-uniform float uExposure;
-uniform float uNoise;
+${lamps}
+${pixel}
 uniform highp sampler2D uShadowMap;
 uniform highp sampler2D uHairFront;
 uniform highp sampler2D uHairLayers;
 uniform int uHairCasts;
 uniform mat4 uShadowMatrix;
 uniform float uShadowTexel;
-uniform int uShadowTaps;
 
 float lobeIrradiance(float mu, float lambda) {
   float eml = exp(-lambda);
@@ -43,10 +71,6 @@ float lobeIrradiance(float mu, float lambda) {
   float n = x0 + x1;
   float y = abs(x0) <= x1 ? n * n / x : clamp(mu, 0.0, 1.0);
   return max(scale * y + bias, 0.0);
-}
-
-vec3 skyColor(vec3 d) {
-  return mix(uGround, uSky, smoothstep(-0.9, 0.9, dot(d, uUp)));
 }
 
 float ggx(float nh, float a2) {
@@ -80,11 +104,6 @@ const vec2 DISC[16] = vec2[16](
   vec2(-0.916, 0.458), vec2(-0.815, -0.879), vec2(-0.383, 0.277), vec2(0.975, 0.756),
   vec2(0.443, -0.975), vec2(0.537, -0.474), vec2(-0.265, -0.419), vec2(0.792, 0.191),
   vec2(-0.242, 0.997), vec2(-0.814, 0.914), vec2(0.200, 0.786), vec2(0.144, -0.141));
-
-/** Interleaved gradient noise that changes with every accumulated image. */
-float pixelNoise() {
-  return fract(52.9829189 * fract(dot(gl_FragCoord.xy + uNoise * 5.588238, vec2(0.06711056, 0.00583715))));
-}
 
 mat2 discSpin() {
   float angle = 6.2831853 * pixelNoise();
@@ -130,14 +149,5 @@ float hairAhead(vec3 world, float radius, float bias) {
 float keyShadow(vec3 world, vec3 n, float radius) {
   if (uShadowTaps == 0) return 1.0;
   return headShadow(world, n, radius) * exp(-1.1 * hairAhead(world, radius * 0.8, 0.0006));
-}
-
-/**
- * Exposed radiance squeezed into 0..1, so that averaging samples does not let
- * single bright ones win. The display pass undoes it before tone mapping.
- */
-vec3 present(vec3 c) {
-  c = max(c * uExposure, 0.0);
-  return c / (1.0 + max(c.r, max(c.g, c.b)));
 }
 `;

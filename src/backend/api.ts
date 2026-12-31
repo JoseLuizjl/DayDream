@@ -5,7 +5,7 @@ import type { AgentStatus, Brush, Catalog, Command, FileState, GroomBrush, Hit, 
 export const api = {
   catalog: () => invoke<Catalog>("catalog"),
   model: () => invoke<ArrayBuffer>("model_bundle"),
-  hair: (id: string) => invoke<ArrayBuffer>("hair_bundle", { id }),
+  hair: (id: string, draft: boolean) => invoke<ArrayBuffer>("hair_bundle", { id, draft }),
   hairFrame: (dt: number) => invoke<ArrayBuffer>("hair_frame", { dt }),
   keepHair: () => invoke<ArrayBuffer>("keep_hair"),
   texture: (name: string) => invoke<ArrayBuffer>("texture", { name }),

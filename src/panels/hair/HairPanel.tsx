@@ -1,6 +1,6 @@
 import { Eye, EyeOff, RotateCcw, Trash2 } from "lucide-react";
 import type { HairArea, HairGroup, HairPatch, Weave } from "../../backend/types";
-import { live, run } from "../../state/editor";
+import { changeView, live, run } from "../../state/editor";
 import { set, useHairGroup, useStore } from "../../state/store";
 import { Choices, NumberRow, Section, Segmented, Toggle } from "../../ui/controls";
 import { groomTool } from "../../viewport/pointer";
@@ -39,8 +39,15 @@ export function HairSettingRow({ group, setting }: { group: HairGroup; setting: 
 function Groups({ selected }: { selected: HairGroup | undefined }) {
   const groups = useStore((s) => s.snapshot!.document.hair);
   const { styles, areas } = useStore((s) => s.catalog!.hair);
+  const drawn = useStore((s) => s.snapshot!.view.shading === "realistic");
   return (
     <Section title="Groups">
+      {!drawn && (
+        <>
+          <p className="hint">Hair is hidden in the clay and wireframe displays.</p>
+          <button type="button" className="wide" onClick={() => void changeView({ shading: "realistic" })}>Show hair</button>
+        </>
+      )}
       <ul className="groups" aria-label="Hair groups">
         {groups.map((g) => (
           <li key={g.id} data-selected={g.id === selected?.id}>
