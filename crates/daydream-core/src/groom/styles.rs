@@ -286,13 +286,10 @@ fn roots(model: &Model, area: Area, count: usize, seed: u32) -> Vec<Root> {
 fn parted(a: &Sprout, part: f32, back: f32) -> Vec3 {
     let q = a.at;
     let top = smoothstep(0.350, 0.392, q.y) * (1.0 - a.loose);
-    let away = if q.x > part { 1.0 } else { -1.0 };
-    mix(v(0.0, -1.0, -0.10), v(away, -0.15, -back), top)
-}
-
-/// Keeps falling hair out of the face.
-fn curtain(q: Vec3) -> Vec3 {
-    v(q.x.signum() * 0.55, 0.0, -0.32) * (smoothstep(0.070, 0.108, q.z) * smoothstep(0.375, 0.33, q.y))
+    let away = if a.root.x > part { 1.0 } else { -1.0 };
+    // Hair at the front crosses the forehead first and falls beside the face.
+    let face = smoothstep(0.040, 0.075, q.z) * smoothstep(0.075, 0.050, away * q.x);
+    mix(v(0.0, -1.0, -0.10), v(away, -0.15, -back), top) + v(away * 2.6, 0.0, -0.4) * face
 }
 
 fn buzz(m: &Model) -> Vec<Group> {
@@ -342,15 +339,15 @@ fn crop(m: &Model) -> Vec<Group> {
                 let swirl = 0.42 * gaussian(32, a.id, 0);
                 // Combed forward, with a fringe that turns down over the forehead.
                 let drop = 0.75 * smoothstep(0.070, 0.115, a.at.z);
-                mix(v(0.0, -1.0, 0.10), v(0.25 + swirl, 0.05 - drop, 0.9), t) + a.normal * (0.34 * t * (1.0 - 0.6 * drop) + 0.12)
+                mix(v(0.0, -1.0, 0.10), v(0.25 + swirl, -0.05 - drop, 0.9), t) + a.normal * (0.20 * t * (1.0 - drop) + 0.08)
             },
             length: |a: &Sprout| 0.009 + top(a.root) * (0.022 + 0.011 * unit(32, a.id, 1)),
-            layer: |a: &Sprout| 0.0025 + 0.006 * top(a.root) * unit(32, a.id, 2),
+            layer: |a: &Sprout| 0.0025 + 0.008 * top(a.root) * unit(32, a.id, 2),
             stop: never,
-            start: 1.0,
+            start: 0.7,
             stiffness: 0.78,
             step: 0.002,
-            hug: false,
+            hug: true,
         },
     );
     vec![scalp(
@@ -371,9 +368,16 @@ fn side_part(m: &Model) -> Vec<Group> {
             flow: |a: &Sprout| {
                 let away = if a.root.x > 0.034 { 1.0 } else { -1.0 };
                 let lift = if away < 0.0 { 0.55 } else { 0.05 } * (-a.s / 0.020).exp();
-                mix(v(0.0, -1.0, -0.45), v(away * 0.9, -0.10 + lift, -0.55), top(a.root) * (1.0 - a.loose))
+                // Past the side of the head there is nothing left to lie on.
+                let side = smoothstep(0.040, 0.066, away * a.at.x);
+                mix(v(0.0, -1.0, -0.45), v(away * 0.9, -0.10 + lift, -0.55), top(a.root) * (1.0 - a.loose.max(side)))
             },
-            length: |a: &Sprout| 0.014 + top(a.root) * (0.058 + 0.014 * unit(33, a.id, 0)),
+            length: |a: &Sprout| {
+                // Ends on the short hair at the side instead of hanging over it.
+                let away = if a.root.x > 0.034 { 1.0 } else { -1.0 };
+                let room = ((0.072 - away * a.root.x) / 0.8).max(0.008);
+                0.014 + top(a.root) * (0.058 + 0.014 * unit(33, a.id, 0)).min(room)
+            },
             layer: |a: &Sprout| 0.0022 + top(a.root) * (0.003 + 0.006 * unit(33, a.id, 1)),
             stop: never,
             start: 0.8,
@@ -432,7 +436,7 @@ fn bob(m: &Model) -> Vec<Group> {
             flow: |a: &Sprout| {
                 let q = a.at;
                 let tuck = v(-q.x.signum() * 0.75, 0.0, -0.1) * smoothstep(0.245, 0.205, q.y);
-                parted(a, 0.022, 0.18) + tuck + curtain(q)
+                parted(a, 0.022, 0.18) + tuck
             },
             length: |_: &Sprout| 0.34,
             layer: |a: &Sprout| 0.0030 + 0.009 * smoothstep(0.24, 0.40, a.root.y) * (0.45 + 0.55 * unit(34, a.id, 0)),
@@ -461,7 +465,7 @@ fn fall(m: &Model, count: usize, per: usize, seed: u32, part: f32, layer: f32) -
             flow: |a: &Sprout| {
                 let q = a.at;
                 let gather = if q.x.abs() > 0.095 { v(-q.x.signum() * 0.35, 0.0, 0.0) } else { Vec3::ZERO };
-                parted(a, part, 0.10) + curtain(q) + gather
+                parted(a, part, 0.10) + gather
             },
             length: |a: &Sprout| 0.42 + 0.04 * unit(seed, a.id, 1),
             layer: |a: &Sprout| 0.0035 + layer * smoothstep(0.24, 0.40, a.root.y) * (0.4 + 0.6 * unit(seed, a.id, 0)),
@@ -516,16 +520,16 @@ fn ringlets(m: &Model) -> Vec<Group> {
     let g = fall(m, 420, 16, 40, 0.003, 0.016);
     let shape = Shape {
         density: 1.0,
-        volume: 14.0,
-        clump: 0.78,
-        clump_size: 13.0,
+        volume: 9.0,
+        clump: 1.0,
+        clump_size: 22.0,
         curl: 1.0,
-        curl_diameter: 15.0,
-        curl_pitch: 30.0,
+        curl_diameter: 18.0,
+        curl_pitch: 40.0,
         curl_start: 0.10,
-        curl_lock: 0.88,
-        frizz: 0.35,
-        flyaways: 0.14,
+        curl_lock: 0.98,
+        frizz: 0.10,
+        flyaways: 0.06,
         length_variation: 0.25,
         length: 0.85,
         ..Default::default()
@@ -708,16 +712,16 @@ fn curls(m: &Model) -> Vec<Group> {
     let shape = Shape {
         density: 1.0,
         volume: 4.0,
-        clump: 0.8,
-        clump_size: 9.0,
+        clump: 1.0,
+        clump_size: 11.0,
         curl: 1.0,
-        curl_diameter: 9.0,
-        curl_pitch: 13.0,
+        curl_diameter: 10.0,
+        curl_pitch: 16.0,
         curl_start: 0.0,
-        curl_lock: 0.85,
+        curl_lock: 0.97,
         curl_breaks: 0.15,
-        frizz: 0.35,
-        flyaways: 0.12,
+        frizz: 0.15,
+        flyaways: 0.06,
         length_variation: 0.3,
         ..Default::default()
     };
@@ -761,7 +765,7 @@ fn sections(m: &Model, count: usize, seed: u32, shape: Shape, weave: Weave) -> V
 fn box_braids(m: &Model) -> Vec<Group> {
     sections(
         m,
-        110,
+        150,
         44,
         Shape {
             density: 1.1,
@@ -770,7 +774,7 @@ fn box_braids(m: &Model) -> Vec<Group> {
             frizz: 0.12,
             flyaways: 0.03,
             weave_diameter: 8.5,
-            weave_pitch: 19.0,
+            weave_pitch: 26.0,
             length_variation: 0.04,
             ..Default::default()
         },
@@ -781,7 +785,7 @@ fn box_braids(m: &Model) -> Vec<Group> {
 fn locs(m: &Model) -> Vec<Group> {
     sections(
         m,
-        120,
+        150,
         45,
         Shape {
             density: 1.1,
@@ -961,7 +965,7 @@ fn down(m: &Model, id: &str, name: &str, area: Area, count: usize, long: f32, li
 fn peach_fuzz(m: &Model) -> Vec<Group> {
     let shape = Shape {
         density: 1.0,
-        thickness: 0.022,
+        thickness: 0.016,
         taper: 0.8,
         volume: 0.0,
         clump: 0.0,
@@ -977,8 +981,8 @@ fn peach_fuzz(m: &Model) -> Vec<Group> {
 
 fn body_hair(m: &Model) -> Vec<Group> {
     let shape = Shape {
-        density: 0.6,
-        thickness: 0.06,
+        density: 0.7,
+        thickness: 0.05,
         volume: 0.0,
         clump: 0.1,
         frizz: 0.8,

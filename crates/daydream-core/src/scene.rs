@@ -140,12 +140,13 @@ pub fn model_bundle(model: &Model) -> Vec<u8> {
 }
 
 /// Render strands of one group in the space of the template head.
-pub fn hair_bundle(model: &Model, group: &Group) -> Vec<u8> {
-    let s = strands::build(model, group);
+pub fn hair_bundle(model: &Model, group: &Group, draft: bool) -> Vec<u8> {
+    let s = if draft { strands::draft(model, group) } else { strands::build(model, group) };
     let mut b = Bundle::default();
     let floats = |p: &[Vec3]| p.iter().flat_map(|p| p.to_array()).map(f32::to_le_bytes).collect::<Vec<_>>();
     b.put("points", "f32", floats(&s.points).into_iter());
     b.put("light", "u8", s.light.iter().flatten().map(|c| [*c]));
+    b.put("shade", "u8", s.shade.iter().flatten().map(|c| [*c]));
     b.put("tint", "u8", s.tint.iter().flatten().map(|c| [*c]));
     b.put("width", "f32", s.width.iter().map(|w| w.to_le_bytes()));
     b.put("guide", "u16", s.guide.iter().flatten().map(|g| g.to_le_bytes()));
@@ -157,6 +158,7 @@ pub fn hair_bundle(model: &Model, group: &Group) -> Vec<u8> {
     b.finish(json!({
         "id": group.id,
         "key": group.strand_key(),
+        "draft": draft,
         "attach": group.attach,
         "strands": s.count(),
         "points": s.per,

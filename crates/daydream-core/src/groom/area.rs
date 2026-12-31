@@ -1,5 +1,7 @@
 //! Where hair grows on the template head, and how roots are spread there.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use glam::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -54,8 +56,8 @@ impl Area {
             Self::Mustache => (2_200, 3_000.0),
             Self::Beard => (9_000, 16_000.0),
             Self::Sideburns => (1_800, 3_000.0),
-            Self::Face => (12_000, 16_000.0),
-            Self::Body => (6_000, 7_000.0),
+            Self::Face => (40_000, 60_000.0),
+            Self::Body => (9_000, 9_000.0),
             Self::Pelt => (60_000, 400_000.0),
         }
     }
@@ -126,7 +128,7 @@ impl Area {
             }
             Self::Body => {
                 let chest = smoothstep(95.0, 20.0, x) * smoothstep(118.0, 75.0, y) * smoothstep(-10.0, 40.0, z);
-                smoothstep(165.0, 120.0, y) * (0.12 + 0.88 * chest)
+                smoothstep(165.0, 120.0, y) * (0.03 + 0.97 * chest)
             }
             Self::Pelt => {
                 let muzzle = if nose { smoothstep(292.0, 306.0, y) } else { 1.0 };
@@ -158,6 +160,33 @@ pub struct Root {
     pub normal: Vec3,
 }
 
+/// Roots of an area and its hairy surface in square meters.
+pub struct Sown {
+    pub roots: Vec<Root>,
+    pub surface: f32,
+}
+
+/// Roots kept from earlier calls, newest first.
+pub type Beds = Mutex<Vec<((Area, usize, u32), Arc<Sown>)>>;
+const BEDS: usize = 12;
+
+/// Like [`scatter`] over a whole area. Remembers recent results because most
+/// settings of a group leave the roots alone.
+pub fn sown(model: &Model, area: Area, count: usize, seed: u32) -> Arc<Sown> {
+    let key = (area, count, seed);
+    let mut beds = model.beds.lock().unwrap_or_else(PoisonError::into_inner);
+    let bed = match beds.iter().position(|(k, _)| *k == key) {
+        Some(i) => beds.remove(i).1,
+        None => {
+            let (roots, surface) = scatter(model, &area.mask(model), count, seed);
+            Arc::new(Sown { roots, surface })
+        }
+    };
+    beds.insert(0, (key, bed.clone()));
+    beds.truncate(BEDS);
+    bed
+}
+
 /// Evenly spread roots. Any prefix covers the whole area, so fewer strands
 /// are an even thinning. Also returns the hairy surface in square meters.
 pub fn scatter(model: &Model, mask: &[f32], count: usize, seed: u32) -> (Vec<Root>, f32) {
@@ -177,7 +206,7 @@ pub fn scatter(model: &Model, mask: &[f32], count: usize, seed: u32) -> (Vec<Roo
         return (Vec::new(), area);
     }
     let mut out: Vec<Root> = Vec::with_capacity(count);
-    let mut spacing = 0.74 * (area / count as f32).sqrt();
+    let mut spacing = 0.66 * (area / count as f32).sqrt();
     let cell = spacing;
     // Buckets of root indices, chained; hash collisions only cost time.
     let mask_bits = (count * 2).next_power_of_two() - 1;

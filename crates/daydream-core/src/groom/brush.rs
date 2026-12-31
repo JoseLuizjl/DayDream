@@ -137,7 +137,7 @@ fn stroke(
         _ => None,
     };
     if let Some(slot) = slot {
-        let top: f32 = if slot == Paint::Density { 1.0 } else { 3.0 };
+        let top: f32 = if slot == Paint::Density { 2.0 } else { 3.0 };
         let mut hit = false;
         for (line, paint) in current.chunks_exact(per).zip(paint) {
             let w = line.iter().map(|p| weight(*p)).fold(0.0, f32::max);

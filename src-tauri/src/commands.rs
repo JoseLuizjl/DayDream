@@ -38,13 +38,13 @@ pub fn model_bundle(app: Shared) -> Response {
 }
 
 #[tauri::command(async)]
-pub fn hair_bundle(app: Shared, id: String) -> Packet {
+pub fn hair_bundle(app: Shared, id: String, draft: bool) -> Packet {
     // Building strands takes a while; work on a copy so editing can continue.
     let (model, group) = {
         let s = app.lock();
         (s.model().clone(), s.document().hair.group(&id).map_err(|e| e.to_string())?.clone())
     };
-    Ok(Response::new(scene::hair_bundle(&model, &group)))
+    Ok(Response::new(scene::hair_bundle(&model, &group, draft)))
 }
 
 /// Advance the hair motion preview and answer with the guides to draw.

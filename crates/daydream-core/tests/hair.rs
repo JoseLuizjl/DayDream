@@ -6,9 +6,9 @@ use daydream_core::groom::carry::{carry, place};
 use daydream_core::groom::field::Field;
 use daydream_core::groom::live::Live;
 use daydream_core::groom::sim::{Air, Motion, Placement, Sim};
-use daydream_core::groom::strands::{build, length, shaped};
+use daydream_core::groom::strands::{Strands, build, draft, length, shaped};
 use daydream_core::groom::styles::STYLES;
-use daydream_core::groom::{Area, Attach, Group};
+use daydream_core::groom::{Area, Attach, Group, Paint};
 use daydream_core::pick::Ray;
 use daydream_core::view::ViewPatch;
 use daydream_core::{Origin, Session};
@@ -75,6 +75,12 @@ fn every_style_builds_clean_strands() {
             assert!(s.points.iter().all(|p| p.is_finite() && p.length() < 1.0), "{} leaves the scene", style.id);
             assert_eq!(s.points.len(), s.count() * s.per);
             assert_eq!(s.light.len(), s.points.len());
+            if ["long", "straight", "bob"].contains(&style.id) {
+                // Between the brows and the lips, where strands from both sides
+                // of a part would average out.
+                let over = |p: &&Vec3| p.x.abs() < 0.035 && p.z > 0.08 && p.y > 0.24 && p.y < 0.31;
+                assert_eq!(s.points.iter().filter(over).count(), 0, "{} hangs in the face", style.id);
+            }
             assert!(s.guide.iter().flatten().all(|k| (*k as usize) < s.guides.count()));
             let depth = |p: &Vec3| -m.skin_field().distance(*p) * 1e3;
             let deepest = s.points.iter().max_by(|a, b| depth(a).total_cmp(&depth(b))).unwrap();
@@ -154,6 +160,22 @@ fn hair_comes_back_after_being_disturbed() {
 }
 
 #[test]
+fn hair_shades_the_skin_below_it() {
+    let s = styled("bob");
+    let m = s.model();
+    let shade = build(m, group(&s, "hair")).shade;
+    assert_eq!(shade.len(), m.positions.len());
+    let open = |x: f32, y: f32, z: f32| {
+        let at = Vec3::new(x, y, z) * 1e-3;
+        let k = (0..shade.len()).min_by(|a, b| m.positions[*a].distance(at).total_cmp(&m.positions[*b].distance(at))).unwrap();
+        shade[k][0] as f32 / 255.0
+    };
+    let (crown, nose) = (open(0.0, 407.0, 0.0), open(0.0, 262.0, 140.0));
+    assert!(crown < 0.4 && nose > 0.9, "crown {crown}, nose {nose}");
+    assert!(build(m, group(&s, "brows")).shade.is_empty());
+}
+
+#[test]
 fn drawing_follows_the_guides() {
     let s = styled("long");
     let g = group(&s, "hair");
@@ -221,6 +243,41 @@ fn grooming_edits_guides_and_undoes() {
 }
 
 #[test]
+fn a_draft_is_a_part_of_the_strands() {
+    let s = styled("long");
+    let g = group(&s, "hair");
+    let (all, some) = (build(s.model(), g), draft(s.model(), g));
+    assert!((0.24..0.26).contains(&(some.count() as f32 / all.count() as f32)));
+    assert!(reach(some.strand(9), all.strand(9)) < 1e-6, "strands moved");
+    let cover = |s: &Strands| s.width.iter().sum::<f32>();
+    assert!((0.95..1.05).contains(&(cover(&some) / cover(&all))));
+}
+
+#[test]
+fn hair_can_be_brushed_thicker_and_thinner() {
+    for area in ["hair", "brows"] {
+        let count = |density: f32, paint: f32| {
+            let s = styled("crop");
+            let mut g = group(&s, area).clone();
+            g.shape.density = density;
+            let mut guides = (*g.guides).clone();
+            guides.paint.iter_mut().for_each(|p| p[Paint::Density as usize] = paint);
+            g.guides = std::sync::Arc::new(guides);
+            (build(s.model(), &g).count() as f32, build(s.model(), &g).points[0])
+        };
+        let ((one, first), (half, _), (double, same)) = (count(1.0, 1.0), count(1.0, 0.5), count(1.0, 2.0));
+        assert!((0.45..0.55).contains(&(half / one)), "{area}: {half} of {one}");
+        assert!((1.7..2.01).contains(&(double / one)), "{area}: {double} from {one}");
+        assert_eq!(first, same, "{area}: thicker hair moved the hairs that were there");
+    }
+    let mut s = styled("bob");
+    let before = build(s.model(), group(&s, "hair")).count();
+    let thicken = json!({ "tool": "density", "radius": 80, "strength": 1, "at": { "point": [80, 330, 0] } });
+    run(&mut s, json!({ "type": "groom_hair", "group": "hair", "strokes": [thicken] }));
+    assert!(build(s.model(), group(&s, "hair")).count() > before);
+}
+
+#[test]
 fn combing_keeps_length() {
     let mut s = styled("bob");
     let long = |s: &Session| {
@@ -262,6 +319,10 @@ fn hanging_hair_lies_on_the_head() {
         far.sort_by(f32::total_cmp);
         let most = far[far.len() * 95 / 100];
         assert!(most < 0.028, "{style} stands {:.0} mm off the head", most * 1e3);
+        let face = |p: &&Vec3| p.x.abs() < 0.040 && p.z > 0.075 && p.y > 0.20 && p.y < 0.315;
+        let throat = |p: &&Vec3| p.x.abs() < 0.030 && p.z > 0.055 && p.y > 0.10 && p.y < 0.18;
+        let over = group(&s, "hair").guides.points.iter().filter(|p| face(p) || throat(p)).count();
+        assert_eq!(over, 0, "{style} hangs in front of the face or throat");
     }
 }
 
@@ -334,5 +395,24 @@ fn simulation_is_fast() {
         ms.sort_by(f64::total_cmp);
         println!("{style}: {} points, best {:.2} ms, median {:.2} ms, p90 {:.2} ms", r.rest.len(), ms[0], ms[30], ms[54]);
         assert!(ms[30] < 16.0);
+    }
+}
+
+/// Prints the cost of building strands again after a setting changed.
+#[test]
+#[ignore = "measures time: cargo test --test hair -- --ignored --nocapture"]
+fn building_is_fast() {
+    for style in ["crop", "bob", "ringlets", "long_fur"] {
+        let s = styled(style);
+        let g = s.document().hair.groups.iter().find(|g| g.style == style).unwrap();
+        let best = |make: &dyn Fn() -> Strands| {
+            let time = |_| {
+                let t = std::time::Instant::now();
+                assert!(make().count() > 100);
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            (0..6).map(time).fold(f64::MAX, f64::min)
+        };
+        println!("{style:>10} {:>5.0} ms, draft {:>4.0} ms", best(&|| build(s.model(), g)), best(&|| draft(s.model(), g)));
     }
 }

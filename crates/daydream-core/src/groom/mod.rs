@@ -11,6 +11,7 @@ pub mod edit;
 pub mod field;
 pub mod light;
 pub mod live;
+mod near;
 mod noise;
 pub mod sim;
 pub mod strands;

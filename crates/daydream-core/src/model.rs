@@ -10,6 +10,7 @@ use crate::appearance::Appearance;
 use crate::asset::Pack;
 use crate::document::Configuration;
 use crate::error::{Error, Result};
+use crate::groom::area::Beds;
 use crate::groom::field::{Field, exterior};
 use crate::groom::styles::Choice;
 
@@ -181,6 +182,7 @@ pub struct Model {
     /// Skin vertices spread over the surface that carry guides with them.
     pub anchors: Vec<u16>,
     skin_field: OnceLock<Field>,
+    pub(crate) beds: Beds,
     pub render: RenderVertices,
     pub configurations: [ConfigurationIndex; 3],
     pub part_index: Vec<Vec<[u16; 3]>>,
@@ -308,6 +310,7 @@ impl Model {
             presets,
             anchors: Vec::new(),
             skin_field: OnceLock::new(),
+            beds: Beds::default(),
             render: RenderVertices {
                 a: pack.array("render.a")?,
                 b: pack.array("render.b")?,

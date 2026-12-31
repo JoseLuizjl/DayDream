@@ -9,10 +9,11 @@ use std::f32::consts::TAU;
 use glam::{Quat, Vec3};
 use rayon::prelude::*;
 
-use super::area::{Root, scatter};
+use super::area::{Root, sown};
 use super::carry::{first_frame, frames};
 use super::field::Field;
-use super::light::{Volume, pack};
+use super::light::{Volume, pack, shade};
+use super::near::Near;
 use super::noise::{drift, hash, signed, unit};
 use super::{Area, Attach, Group, Guides, Paint, Weave};
 use crate::model::{Model, smoothstep};
@@ -21,6 +22,8 @@ use crate::model::{Model, smoothstep};
 const BUDGET: usize = 700_000;
 const MIN_POINTS: usize = 4;
 const MAX_POINTS: usize = 72;
+/// Woven bundles cross many times along a strand.
+const MAX_WOVEN_POINTS: usize = 160;
 
 pub struct Strands {
     /// Points per strand.
@@ -40,6 +43,9 @@ pub struct Strands {
     pub tint: Vec<[u8; 4]>,
     /// Hair between each point and the light; see [`super::light`].
     pub light: Vec<[u8; 4]>,
+    /// Light that gets through to each vertex of the head; empty for sparse
+    /// hair and drafts.
+    pub shade: Vec<[u8; 4]>,
     /// The guides after the length setting; `guide` refers to these.
     pub guides: Guides,
 }
@@ -109,21 +115,26 @@ fn outward(p: Vec3) -> Vec3 {
     (p - Vec3::new(0.0, p.y.clamp(0.15, 0.315), 0.0)).normalize_or(Vec3::Y)
 }
 
-/// The two closest guides that leave the skin in a similar direction, so that
-/// strands never bridge a part.
-fn carriers(root: Vec3, starts: &[Vec3], lean: &[Vec3]) -> ([u16; 2], f32) {
-    let first = (0..starts.len()).min_by(|a, b| starts[*a].distance_squared(root).total_cmp(&starts[*b].distance_squared(root)));
-    let first = first.unwrap_or(0);
-    let mut second = (f32::MAX, first);
-    for k in (0..starts.len()).filter(|k| *k != first) {
-        let d = starts[k].distance_squared(root);
-        if d < second.0 && lean[k].dot(lean[first]) > 0.55 {
-            second = (d, k);
-        }
-    }
-    let (a, b) = (starts[first].distance(root) + 1e-4, second.0.sqrt() + 1e-4);
-    let share = if second.1 == first || b > 4.0 * a + 0.03 { 1.0 } else { b / (a + b) };
-    ([first as u16, second.1 as u16], share)
+/// Where a guide heads from its root, shortly after it and halfway. Long hair
+/// from both sides of a part ends up hanging the same way.
+type Lean = [Vec3; 2];
+
+fn lean(line: &[Vec3]) -> Lean {
+    [(line.len() / 5).max(1), line.len() / 2].map(|i| (line[i] - line[0]).normalize_or(Vec3::Y))
+}
+
+fn alike(a: &Lean, b: &Lean) -> bool {
+    a[0].dot(b[0]) > 0.55 && a[1].dot(b[1]) > 0.55
+}
+
+/// The two closest guides that take a similar way, so that strands never
+/// bridge a part.
+fn carriers(root: Vec3, starts: &Near, lean: &[Lean]) -> ([u16; 2], f32) {
+    let (first, a) = starts.closest(root, 1.0, |_| true).unwrap_or_default();
+    let a = a.sqrt() + 1e-4;
+    let second = starts.closest(root, 4.0 * a + 0.03, |k| k != first && alike(&lean[k], &lean[first]));
+    let (second, share) = second.map_or((first, 1.0), |(k, b)| (k, (b.sqrt() + 1e-4) / (a + b.sqrt() + 1e-4)));
+    ([first as u16, second as u16], share)
 }
 
 struct Seedling {
@@ -216,24 +227,34 @@ impl Builder<'_> {
 }
 
 pub fn build(model: &Model, group: &Group) -> Strands {
+    part_of(model, group, 1.0)
+}
+
+/// Fewer but wider strands, for hair that is changing under the pointer.
+pub fn draft(model: &Model, group: &Group) -> Strands {
+    part_of(model, group, 0.25)
+}
+
+fn part_of(model: &Model, group: &Group, share: f32) -> Strands {
     let guides = shaped(group);
-    if group.direct { direct(model, group, guides) } else { grown(model, group, guides) }
+    if group.direct { direct(model, group, guides) } else { grown(model, group, guides, share) }
 }
 
 /// Points needed to draw the bends of this group.
 fn points_per_strand(group: &Group, long: f32) -> usize {
     let s = &group.shape;
     let curls = if s.curl > 0.02 { long / (s.curl_pitch * 1e-3) * 8.0 } else { 0.0 };
-    let weave = if group.weave == Weave::None { 0.0 } else { long / (s.weave_pitch * 1e-3) * 9.0 };
-    ((long / 0.008).max(curls).max(weave) as usize + 3).clamp(MIN_POINTS, MAX_POINTS)
+    let woven = matches!(group.weave, Weave::Braid | Weave::Twist);
+    let (weave, most) = if woven { (long / (s.weave_pitch * 1e-3) * 9.0, MAX_WOVEN_POINTS) } else { (0.0, MAX_POINTS) };
+    ((long / 0.008).max(curls).max(weave) as usize + 3).clamp(MIN_POINTS, most)
 }
 
-fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
+fn grown(model: &Model, group: &Group, guides: Guides, share: f32) -> Strands {
     let (shape, seed) = (&group.shape, group.seed);
     let field = model.skin_field();
     let n = guides.count();
     let starts: Vec<Vec3> = (0..n).map(|k| guides.guide(k)[0]).collect();
-    let lean: Vec<Vec3> = (0..n).map(|k| (guides.guide(k)[guides.per / 2] - starts[k]).normalize_or(Vec3::Y)).collect();
+    let lean: Vec<Lean> = (0..n).map(|k| lean(guides.guide(k))).collect();
     let long: Vec<f32> = (0..n).map(|k| length(guides.guide(k))).collect();
     let mut sorted = long.clone();
     sorted.sort_by(f32::total_cmp);
@@ -241,16 +262,27 @@ fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
 
     let (drawn, hairs) = group.area.strands();
     let wanted = ((drawn as f32 * shape.density) as usize).min(BUDGET / per);
-    let (seeds, surface) = if group.attach == Attach::Tie {
-        (tied(&guides, &starts, wanted, shape.volume * 1e-3, seed), 0.0)
-    } else {
-        let (roots, surface) = scatter(model, &group.area.mask(model), wanted, seed);
-        let place = |root: Root| {
-            let (guide, blend) = carriers(root.position, &starts, &lean);
+    let drawn = (wanted as f32 * share).ceil() as usize;
+    let around = Near::new(&starts, 0.012);
+    let sow = |seed: u32| {
+        if group.attach == Attach::Tie {
+            return (tied(&guides, &starts, drawn, shape.volume * 1e-3, seed), 0.0);
+        }
+        // A part of all roots, so that every strand stays where it was.
+        let sown = sown(model, group.area, wanted, seed);
+        let place = |root: &Root| {
+            let root = *root;
+            let (guide, blend) = carriers(root.position, &around, &lean);
             Seedling { root, guide, blend }
         };
-        (roots.into_par_iter().map(place).collect::<Vec<_>>(), surface)
+        (sown.roots[..drawn.min(sown.roots.len())].par_iter().map(place).collect::<Vec<_>>(), sown.surface)
     };
+    let (mut seeds, surface) = sow(seed);
+    let sown = seeds.len();
+    // Hair brushed thicker grows between the hairs that are there already.
+    if (0..n).any(|k| guides.paint(k, Paint::Density) > 1.0) {
+        seeds.extend(sow(seed ^ 0x3d).0);
+    }
     let turn = (0..n).map(|k| frames(guides.guide(k), first_frame(guides.guide(k)[1] - starts[k]))).collect();
     let b = Builder { group, guides: &guides, turn, long, per };
 
@@ -263,7 +295,9 @@ fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
     } else {
         (surface / (size * size * 0.87)) as usize
     }
-    .min(seeds.len() / 3);
+    .min(sown / 3);
+    let lead_roots: Vec<Vec3> = seeds[..leads].iter().map(|s| s.root.position).collect();
+    let lead_near = Near::new(&lead_roots, size);
     let lead_lines: Vec<Vec3> = (0..leads)
         .into_par_iter()
         .flat_map_iter(|k| {
@@ -274,23 +308,20 @@ fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
         })
         .collect();
 
-    let keep: Vec<usize> = (0..seeds.len()).filter(|k| unit(seed ^ 0x33, *k as u32, 0) < b.paint(&seeds[*k], Paint::Density)).collect();
+    let kept = |k: &usize| unit(seed ^ 0x33, *k as u32, 0) < b.paint(&seeds[*k], Paint::Density) - (*k / sown) as f32;
+    let keep: Vec<usize> = (0..sown).flat_map(|k| [k, k + sown]).filter(|k| *k < seeds.len()).filter(kept).collect();
     let lines: Vec<(Vec<Vec3>, f32, bool)> = keep
         .par_iter()
         .map(|k| {
             let s = &seeds[*k];
-            let near = |j: &usize| {
-                let away = seeds[*j].root.position.distance_squared(s.root.position);
-                let same = lean[seeds[*j].guide[0] as usize].dot(lean[s.guide[0] as usize]) > 0.55;
-                if same { away } else { f32::MAX }
-            };
-            let lead = (0..leads).min_by(|a, b| near(a).total_cmp(&near(b))).filter(|j| near(j) < 9.0 * size * size);
-            strand(&b, *k, s, lead.map(|j| (j as u32, &lead_lines[j * per..(j + 1) * per])), field)
+            let same = |j: usize| alike(&lean[seeds[j].guide[0] as usize], &lean[s.guide[0] as usize]);
+            let lead = lead_near.closest(s.root.position, 3.0 * size, same);
+            strand(&b, *k, s, lead.map(|(j, _)| (j as u32, &lead_lines[j * per..(j + 1) * per])), field)
         })
         .collect();
 
     // Fewer drawn strands than hairs: widen them to keep some of the coverage.
-    let widen = (hairs * shape.density / wanted.max(1) as f32).max(1.0).powf(0.62);
+    let widen = (hairs * shape.density / wanted.max(1) as f32).max(1.0).powf(0.62) / share;
     let mut out = Strands {
         per,
         points: Vec::with_capacity(lines.len() * per),
@@ -302,6 +333,7 @@ fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
         bary: Vec::new(),
         tint: Vec::new(),
         light: Vec::new(),
+        shade: Vec::new(),
         guides: Guides::default(),
     };
     for (k, (line, reach, stray)) in keep.iter().zip(lines) {
@@ -317,12 +349,15 @@ fn grown(model: &Model, group: &Group, guides: Guides) -> Strands {
         out.tint.push(tint(seed, *k as u32, stray));
     }
     let dense = matches!(group.area, Area::Scalp | Area::Beard | Area::Pelt | Area::Mustache);
-    out.light = if dense && !out.points.is_empty() {
+    if dense && !out.points.is_empty() {
         let volume = Volume::new(&out.points, per, |k| out.width[k], field);
-        out.points.par_iter().map(|p| pack(volume.at(*p))).collect()
+        out.light = out.points.par_iter().map(|p| pack(volume.at(*p))).collect();
+        if share == 1.0 {
+            out.shade = shade(&volume, model);
+        }
     } else {
-        alone(&out.points, field)
-    };
+        out.light = alone(&out.points, field);
+    }
     out.guides = guides;
     out
 }
@@ -380,6 +415,7 @@ fn strand(b: &Builder, k: usize, s: &Seedling, lead: Option<(u32, &[Vec3])>, fie
             let u = v * reach;
             let arc = u * long;
             let mut p = b.base(k, s, u);
+            let mut joined = 1.0;
             if g.weave != Weave::None {
                 let guide = along(b.guides.guide(s.guide[0] as usize), u);
                 // Hair runs from its root into the weave.
@@ -388,13 +424,15 @@ fn strand(b: &Builder, k: usize, s: &Seedling, lead: Option<(u32, &[Vec3])>, fie
                 let x = u * (b.per - 1) as f32;
                 let i = (x as usize).min(b.per - 2);
                 let center = lines[i].lerp(lines[i + 1], x - i as f32);
-                p = p.lerp(center, gather * smoothstep(0.0, 1.0, u.powf(0.62)));
+                // Curls form close to the skin; straight hair joins towards the tips.
+                joined = smoothstep(0.0, 1.0, u.powf(0.62 - 0.30 * curl.min(1.0)));
+                p = p.lerp(center, gather * joined);
             }
             if curl > 0.0 {
                 let a = b.phase(owner, arc, pitch) + offset;
                 let ramp = smoothstep(shape.curl_start * 0.6, shape.curl_start + 0.12, u);
                 let (side, out) = b.across(s, u, p);
-                p += (side * a.cos() + out * (a.sin() * (1.0 - shape.curl_flatness))) * (radius * ramp);
+                p += (side * a.cos() + out * (a.sin() * (1.0 - shape.curl_flatness))) * (radius * ramp * (0.25 + 0.75 * joined));
             }
             let rough = (0.35 + 1.9 * u) * 1e-3 * frizz * wild * (long / 0.06).clamp(0.25, 1.6);
             p += drift(seed ^ 0x2b, id, arc / 0.014) * rough;
@@ -407,14 +445,33 @@ fn strand(b: &Builder, k: usize, s: &Seedling, lead: Option<(u32, &[Vec3])>, fie
     (line, reach, stray)
 }
 
-/// Every guide is one hair.
+/// Every guide is one hair. A density above 1 adds hairs between neighbors.
 fn direct(model: &Model, group: &Group, guides: Guides) -> Strands {
-    let count = (guides.count() as f32 * group.shape.density.min(1.0)).round() as usize;
-    let kept: Vec<usize> = (0..count).filter(|k| unit(group.seed ^ 0x33, *k as u32, 0) < guides.paint(*k, Paint::Density)).collect();
-    let points: Vec<Vec3> = kept.iter().flat_map(|k| guides.guide(*k).iter().copied()).collect();
+    let (n, per) = (guides.count(), guides.per);
+    let starts: Vec<Vec3> = (0..n).map(|k| guides.guide(k)[0]).collect();
+    let lean: Vec<Lean> = (0..n).map(|k| lean(guides.guide(k))).collect();
+    let (mut kept, mut points) = (Vec::new(), Vec::new());
+    for k in 0..n {
+        let dense = group.shape.density * guides.paint(k, Paint::Density);
+        let chance = |of: u32| unit(group.seed ^ 0x33, k as u32, of);
+        if chance(0) < dense {
+            kept.push(k);
+            points.extend_from_slice(guides.guide(k));
+        }
+        if chance(1) < dense - 1.0 {
+            let near = |j: &usize| starts[*j].distance_squared(starts[k]);
+            let beside = (0..n).filter(|j| *j != k && alike(&lean[*j], &lean[k])).min_by(|a, b| near(a).total_cmp(&near(b)));
+            if let Some(j) = beside.filter(|j| near(j) < 0.004 * 0.004) {
+                kept.push(k);
+                let share = 0.2 + 0.25 * chance(2);
+                points.extend((0..per).map(|i| guides.guide(k)[i].lerp(guides.guide(j)[i], share)));
+            }
+        }
+    }
     Strands {
         per: guides.per,
         light: alone(&points, model.skin_field()),
+        shade: Vec::new(),
         points,
         width: kept.iter().map(|k| group.shape.thickness * 1e-3 * (1.0 + 0.2 * signed(group.seed, *k as u32, 5))).collect(),
         guide: kept.iter().map(|k| [*k as u16; 2]).collect(),
