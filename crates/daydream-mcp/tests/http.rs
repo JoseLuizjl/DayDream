@@ -129,7 +129,18 @@ async fn tools_are_described() {
     let tools = f.rpc("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().clone();
     assert!(tools.iter().all(|t| t["description"].as_str().is_some_and(|d| d.len() > 20)));
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for wanted in ["get_character", "set_shape", "move_rig_handles", "sculpt", "set_expression", "capture_viewport", "export_glb", "undo"] {
+    for wanted in [
+        "get_character",
+        "set_shape",
+        "move_rig_handles",
+        "sculpt",
+        "set_expression",
+        "set_hairstyle",
+        "groom_hair",
+        "capture_viewport",
+        "export_glb",
+        "undo",
+    ] {
         assert!(names.contains(&wanted), "{wanted} missing");
     }
 }
@@ -156,6 +167,35 @@ async fn edits_share_state_and_history_with_the_interface() {
     f.ok("redo", json!({})).await;
     assert_eq!(f.host.lock().document().appearance.freckles, 0.4);
     assert!(f.host.changes.load(Ordering::Relaxed) >= 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hair_is_styled_groomed_and_settled() {
+    let f = Fixture::new().await;
+    let options = f.ok("list_options", json!({ "section": "hair" })).await;
+    assert!(options["styles"].as_array().unwrap().iter().any(|s| s["id"] == "bob" && s["area"] == "scalp"));
+    f.ok("set_hairstyle", json!({ "style": "bob" })).await;
+    f.ok("set_hairstyle", json!({ "style": "stubble" })).await;
+    let settings = json!({ "group": "scalp", "shape": { "curl": 0.6 }, "material": { "melanin": 0.4 }, "physics": { "hold": 0.1 } });
+    f.ok("set_hair", settings).await;
+    let comb = json!({ "tool": "comb", "radius": 40, "strength": 1, "at": { "handle": "temple_l" }, "displacement": [25, 0, -20] });
+    f.ok("groom_hair", json!({ "group": "hair", "strokes": [comb] })).await;
+    f.ok("settle_hair", json!({ "group": "hair", "seconds": 0.3 })).await;
+
+    let c = f.ok("get_character", json!({})).await;
+    let of = |id: &str| c["hair"].as_array().unwrap().iter().find(|g| g["id"] == id).cloned().unwrap();
+    assert_eq!(of("hair")["style"], "bob");
+    assert!(of("hair")["guides"]["mean_length_mm"].as_f64().unwrap() > 80.0);
+    assert!((of("hair")["shape"]["curl"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+    assert_eq!(of("beard")["style"], "stubble");
+    assert_eq!(f.ok("undo", json!({ "steps": 3 })).await["undone"], json!(["Settle hair", "Comb hair", "Hair"]));
+    f.ok("remove_hair", json!({ "group": "beard" })).await;
+
+    assert!(f.refused("set_hairstyle", json!({ "style": "mohawk" })).await.contains("bob"));
+    assert!(f.refused("set_hair", json!({ "group": "tail", "shape": { "curl": 1 } })).await.contains("hair"));
+    assert!(f.refused("set_hair", json!({ "group": "hair", "shape": { "curl": 7 } })).await.contains("curl"));
+    assert!(f.refused("set_hair", json!({ "group": "hair", "curl": 1 })).await.contains("under shape"));
+    assert_eq!(f.call("settle_hair", json!({ "group": "hair", "time": 1 })).await["structuredContent"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -5,6 +5,9 @@ use base64::Engine;
 use daydream_core::command::{HandleMove, RigTarget, SidedValue};
 use daydream_core::appearance::AppearancePatch;
 use daydream_core::export::{self, Options};
+use daydream_core::groom::GroupPatch;
+use daydream_core::groom::edit::{GroomStroke, Settle};
+use daydream_core::groom::strands;
 use daydream_core::project::{self, EXTENSION};
 use daydream_core::sculpt::Stroke;
 use daydream_core::view::ViewPatch;
@@ -23,6 +26,8 @@ const INSTRUCTIONS: &str = "Edits the realistic 3D character open in DayDream. T
 and shares the undo history. Work in small steps: get_character and list_options first, then edit, then capture_viewport to look at \
 the result and refine. Lengths are millimeters and angles degrees. +x is the character's left, +y up, +z forward, out of the face. \
 Shape edits change the identity, expressions pose it, and sculpting is a third layer on top; none of them overwrites another. \
+Hair is a list of groups (scalp, brows, lashes, beard, fur and so on), each with its own shape, material and physics; tools take a \
+group id, an area or \"all\". \
 Group related edits with edit_character so that they undo together.";
 
 #[derive(Clone)]
@@ -41,6 +46,7 @@ enum Section {
     Handles,
     Expressions,
     Appearance,
+    Hair,
     Regions,
     All,
 }
@@ -131,6 +137,53 @@ struct Express {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct Hairstyle {
+    /// Style id from list_options with section "hair".
+    style: String,
+    /// Keep the hair already there. By default a style replaces the hair of
+    /// the areas it covers.
+    #[serde(default)]
+    add: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HairSettings {
+    /// Group id, area, or "all".
+    group: String,
+    #[serde(flatten)]
+    changes: GroupPatch,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GroomStrokes {
+    /// Group id, area, or "all".
+    group: String,
+    strokes: Vec<GroomStroke>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SettleHair {
+    /// Group id, area, or "all".
+    group: String,
+    /// Simulated time, 0.1 to 8 seconds. Defaults to 2.
+    seconds: Option<f32>,
+    /// Head orientation meanwhile as pitch, yaw and roll in degrees. Positive
+    /// pitch looks down.
+    lean: Option<[f32; 3]>,
+    /// Wind speed in meters per second.
+    wind: Option<f32>,
+    /// 0 blows towards the face, 90 from the character's left.
+    wind_direction: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HairGroup {
+    /// Group id, area, or "all".
+    group: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Edits {
     /// Name of the undo step.
     label: String,
@@ -163,6 +216,10 @@ struct Capture {
     /// Draw the rig handles over the image.
     #[serde(default)]
     show_rig: bool,
+    /// Film quality: every hair, soft shadows and no aliasing. Takes several
+    /// seconds, so use it for final images.
+    #[serde(default)]
+    film: bool,
     /// Camera and lighting to set before capturing.
     view: Option<ViewPatch>,
 }
@@ -223,11 +280,29 @@ fn character(s: &Session) -> Value {
         "expression": d.expression,
         "sculpt": { "enabled": d.sculpt.enabled, "strength": d.sculpt.strength, "vertices": sculpted, "deepest_mm": deepest },
         "appearance": d.appearance,
+        "hair": hair(s),
         "view": s.view(),
         "measurements_mm": measurements(s),
         "status": s.status(),
         "history": s.history().iter().rev().take(10).map(|e| json!([e.label, e.origin])).collect::<Vec<_>>(),
     })
+}
+
+/// Hair groups with their settings and the length of their guides.
+fn hair(s: &Session) -> Vec<Value> {
+    let describe = |g: &daydream_core::groom::Group| {
+        let mut v = json!(g);
+        let guides = strands::shaped(g);
+        let long = (0..guides.count()).map(|k| strands::length(guides.guide(k)));
+        let (total, longest) = long.fold((0.0, 0.0f32), |(sum, top), l| (sum + l, top.max(l)));
+        v["guides"] = json!({
+            "count": guides.count(),
+            "mean_length_mm": (total / guides.count().max(1) as f32 * 1e3).round(),
+            "longest_mm": (longest * 1e3).round(),
+        });
+        v
+    };
+    s.document().hair.groups.iter().map(describe).collect()
 }
 
 /// Distances between landmarks of the current pose.
@@ -295,7 +370,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Describe the open character: shape, expression, sculpt, appearance, camera, face measurements in millimeters, and recent history.",
+        description = "Describe the open character: shape, expression, sculpt, appearance, hair groups, camera, face measurements in millimeters, and recent history.",
         annotations(read_only_hint = true)
     )]
     async fn get_character(&self) -> Reply {
@@ -303,7 +378,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "List valid names and ranges: presets, shape parameters, rig handles with their current positions in millimeters, expressions, appearance settings, and sculpt regions.",
+        description = "List valid names and ranges: presets, shape parameters, rig handles with their current positions in millimeters, expressions, appearance settings, hairstyles with every hair setting as [minimum, maximum, default], and sculpt regions.",
         annotations(read_only_hint = true)
     )]
     async fn list_options(&self, Parameters(p): Parameters<ListOptions>) -> Reply {
@@ -322,6 +397,7 @@ impl Tools {
             Section::Handles => json!({ "handles": handles }),
             Section::Expressions => json!({ "presets": take("expressionPresets"), "expressions": take("expressions"), "gaze_limits": take("gazeLimits") }),
             Section::Appearance => take("appearance"),
+            Section::Hair => take("hair"),
             Section::Regions => json!({ "regions": take("regions") }),
             Section::All => {
                 all["handles"] = handles.into();
@@ -407,9 +483,58 @@ impl Tools {
         self.edit(&c, None)
     }
 
-    #[tool(description = "Change skin, eyes, brows, lashes and hair. Omitted settings keep their value.")]
+    #[tool(description = "Change skin and eyes. Omitted settings keep their value.")]
     async fn set_appearance(&self, Parameters(changes): Parameters<AppearancePatch>) -> Reply {
         self.edit(&[Command::SetAppearance { changes }], None)
+    }
+
+    #[tool(
+        description = "Give the character a hairstyle, brows, lashes, a beard, body hair or fur. It replaces the hair of the same area and takes over its color."
+    )]
+    async fn set_hairstyle(&self, Parameters(p): Parameters<Hairstyle>) -> Reply {
+        let style = p.style;
+        self.edit(&[if p.add { Command::AddHair { style } } else { Command::SetHairstyle { style } }], None)
+    }
+
+    #[tool(
+        description = "Change the shape (density, length, curl, clumping, frizz...), material (pigment, dye, roughness, wetness...) or physics of hair groups. Omitted settings keep their value."
+    )]
+    async fn set_hair(&self, Parameters(p): Parameters<HairSettings>) -> Reply {
+        if p.changes == GroupPatch::default() {
+            return Ok(refuse("nothing to change; put settings under shape, material or physics"));
+        }
+        self.edit(&[Command::SetHair { group: p.group, changes: Box::new(p.changes) }], None)
+    }
+
+    #[tool(
+        description = "Groom hair with comb, grow, cut, lift, smooth, part, clump, curl, frizz or density strokes at a rig handle or a point in millimeters. The point can lie away from the skin to reach the lengths."
+    )]
+    async fn groom_hair(&self, Parameters(p): Parameters<GroomStrokes>) -> Reply {
+        self.edit(&[Command::GroomHair { group: p.group, strokes: p.strokes }], None)
+    }
+
+    #[tool(
+        description = "Let hair fall under gravity and wind for a while, with the head leaned if wanted, and keep the result as its groomed shape."
+    )]
+    async fn settle_hair(&self, Parameters(p): Parameters<SettleHair>) -> Reply {
+        let usual = Settle::default();
+        let settle = Settle {
+            seconds: p.seconds.unwrap_or(usual.seconds),
+            lean: p.lean.unwrap_or(usual.lean),
+            wind: p.wind.unwrap_or(usual.wind),
+            wind_direction: p.wind_direction.unwrap_or(usual.wind_direction),
+        };
+        self.edit(&[Command::SettleHair { group: p.group, settle }], None)
+    }
+
+    #[tool(description = "Undo all grooming of hair groups: their guides return to the preset, their settings stay.")]
+    async fn reset_hair(&self, Parameters(p): Parameters<HairGroup>) -> Reply {
+        self.edit(&[Command::ResetHair { group: p.group }], None)
+    }
+
+    #[tool(description = "Remove hair groups from the character.")]
+    async fn remove_hair(&self, Parameters(p): Parameters<HairGroup>) -> Reply {
+        self.edit(&[Command::RemoveHair { group: p.group }], None)
     }
 
     #[tool(description = "Apply several edits of any kind as one undo step. If one fails, none is applied.")]
@@ -446,7 +571,9 @@ impl Tools {
         self.step(p.steps, "redone", Session::redo)
     }
 
-    #[tool(description = "Set the camera, lighting and shading that the person sees and captures use. Not part of the undo history.")]
+    #[tool(
+        description = "Set the camera, lighting, shading and hair motion preview that the person sees and captures use. Not part of the undo history."
+    )]
     async fn set_view(&self, Parameters(patch): Parameters<ViewPatch>) -> Reply {
         let mut s = self.host.lock();
         let result = s.set_view(&patch);
@@ -467,7 +594,7 @@ impl Tools {
             }
             self.host.changed();
         }
-        match self.host.capture(CaptureRequest { width, height, rig: p.show_rig }).await {
+        match self.host.capture(CaptureRequest { width, height, rig: p.show_rig, film: p.film }).await {
             Ok(png) => {
                 let data = base64::engine::general_purpose::STANDARD.encode(png);
                 let note = json!({ "width": width, "height": height, "view": self.host.lock().view() });
@@ -492,7 +619,7 @@ impl Tools {
         if path.exists() && !p.overwrite && self.host.project_path().as_ref() != Some(&path) {
             return Ok(refuse(format!("\"{}\" already exists; set overwrite to replace it", p.name)));
         }
-        let thumbnail = self.host.capture(CaptureRequest { width: 256, height: 256, rig: false }).await.ok();
+        let thumbnail = self.host.capture(CaptureRequest { width: 256, height: 256, rig: false, film: false }).await.ok();
         let mut s = self.host.lock();
         let revision = s.revision();
         let saved = project::encode(s.model(), s.document(), s.view(), thumbnail.as_deref())

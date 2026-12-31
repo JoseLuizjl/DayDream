@@ -51,6 +51,7 @@ function Performance() {
       {measured && (
         <p className="hint">
           {measured.fps.toFixed(0)} frames per second at {measured.width} × {measured.height}; median {measured.median.toFixed(1)} ms, 95th percentile {measured.p95.toFixed(1)} ms.
+          {measured.effort < 0.99 && ` ${(measured.effort * 100).toFixed(0)}% of the hair is drawn while moving.`}
         </p>
       )}
       <p className="hint">{adapter}</p>

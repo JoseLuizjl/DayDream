@@ -32,7 +32,7 @@ A face is the sum of independent layers, so editing one never overwrites another
 2. Sculpt: a displacement per vertex, with a switch and a blend amount.
 3. Expression: 68 blendshape weights and a gaze direction.
 
-Appearance (skin, eyes, hair) is separate from all three. Camera, light and shading belong to the view, which is saved with the project but is not part of the undo history.
+Appearance (skin and eyes) and hair are separate from all three. Hair is described in [hair.md](hair.md). Camera, light and shading belong to the view, which is saved with the project but is not part of the undo history.
 
 The three geometry configurations are index ranges over one vertex set. Switching between them never touches the layers.
 
@@ -46,17 +46,17 @@ A drag or an agent's group is a transaction: many updates, one undo step. While 
 
 After each edit the core answers with a packet: a JSON snapshot followed by the rest positions and normals of the vertices that changed. The viewport uploads only those ranges.
 
-Expression shapes live in half-float texture arrays and are summed in the vertex shader. The CPU repeats the same sum only for the few hundred vertices that carry lashes, brows and handles. The rule that keeps eyelids outside the eyeball exists in three places that must agree: `evaluate.rs`, `follower.ts` and `shaders/deform.ts`.
+Expression shapes live in half-float texture arrays and are summed in the vertex shader. The CPU repeats the same sum only for the vertices that carry hair roots and handles. The rule that keeps eyelids outside the eyeball exists in three places that must agree: `evaluate.rs`, `follower.ts` and `shaders/deform.ts`.
 
-The viewport draws on demand. Nothing is rendered while nothing changes.
+Strands of a hair group are a separate bundle, fetched again only when something that shapes them changes. Guide positions are a small packet of their own, requested after every edit and on every frame of the motion preview.
+
+The viewport draws on demand. After the last change it refines the image for a few frames and then stops.
 
 ## Rendering
 
-Materials are written directly in GLSL. Lights are spherical Gaussian lobes plus one shadow-casting key light. Skin adds a wider, redder lobe per color channel to approximate subsurface scattering (after Matt Pettineo's and Stephen Hill's work), two specular lobes, and tiling pore detail. Tone mapping happens in the shader, so captures match the screen.
+Materials are written directly in GLSL. Lights are spherical Gaussian lobes plus one shadow-casting key light. Skin adds a wider, redder lobe per color channel to approximate subsurface scattering (after Matt Pettineo's and Stephen Hill's work), two specular lobes, and tiling pore detail. Surfaces write linear color into a multisampled half-float target, squeezed into 0 to 1 so that single bright samples do not dominate the average. A last pass undoes that and applies the tone curve. Captures go through the same passes, so they match the screen.
 
-Hair, brows and lashes are camera-facing ribbons drawn with instancing and alpha to coverage.
-
-Reduced quality lowers the resolution and shadow size, drops pore detail and draws half of the hair strands.
+Reduced quality lowers the resolution, shadow size and sample count, drops pore detail and draws fewer hair strands.
 
 ## Rig handles
 
@@ -64,4 +64,4 @@ Moving a handle in shape mode stores an offset spread over its region. In expres
 
 ## Files
 
-A `.daydream` project is a zip archive with a JSON document, the sculpt deltas and a thumbnail. Files are replaced atomically. Unsaved work is written to the application data folder every 15 seconds and offered on the next start.
+A `.daydream` project is a zip archive with a JSON document, the sculpt deltas, the hair guides and a thumbnail. Projects of format 1, whose hair was a preset name, are converted when opened. Files are replaced atomically. Unsaved work is written to the application data folder every 15 seconds and offered on the next start.

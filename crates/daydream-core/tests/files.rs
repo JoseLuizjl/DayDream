@@ -108,7 +108,7 @@ fn glb_is_well_formed() {
     let at = names.iter().position(|n| n == "lip_corner_puller_l").unwrap();
     assert!((head["weights"][at].as_f64().unwrap() - 0.6).abs() < 1e-5);
     let names: Vec<_> = list("nodes").iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect();
-    for wanted in ["Head", "Left Eye", "Right Cornea", "Upper Teeth", "Tongue", "Low bun"] {
+    for wanted in ["Head", "Left Eye", "Right Cornea", "Upper Teeth", "Tongue", "Hair", "Bun", "Brows", "Lashes"] {
         assert!(names.iter().any(|n| n == wanted), "{wanted} missing from {names:?}");
     }
 }
@@ -120,4 +120,44 @@ fn glb_can_bake_the_pose() {
     let (root, _) = parse(&glb);
     assert!(root["meshes"][0]["primitives"][0].get("targets").is_none());
     assert!(export::glb(s.model(), s.document(), Options { texture_size: 333, ..Default::default() }).is_err());
+}
+
+/// Rewrite a project as an earlier version of the format.
+fn as_format_1(s: &daydream_core::Session, look: Value) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let new = project::encode(s.model(), s.document(), s.view(), None).unwrap();
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(new)).unwrap();
+    let mut text = String::new();
+    from.by_name("project.json").unwrap().read_to_string(&mut text).unwrap();
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    json["format"] = 1.into();
+    json["document"].as_object_mut().unwrap().remove("hair");
+    json["view"].as_object_mut().unwrap().remove("hair");
+    json["document"]["appearance"].as_object_mut().unwrap().extend(look.as_object().unwrap().clone());
+    let mut sculpt = Vec::new();
+    from.by_name("sculpt.bin").unwrap().read_to_end(&mut sculpt).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, data) in [("project.json", json.to_string().into_bytes()), ("sculpt.bin", sculpt)] {
+        out.start_file(name, options).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+#[test]
+fn format_1_projects_open_with_their_hairstyle() {
+    let s = customized();
+    let look = json!({ "hair_style": "bob", "hair_melanin": 0.5, "hair_redness": 0.8, "hair_gray": 0.1, "brow_style": "full", "brow_density": 0.7, "lash_length": 1.2 });
+    let (doc, _) = project::decode(s.model(), &as_format_1(&s, look)).unwrap();
+    let styles: Vec<_> = doc.hair.groups.iter().map(|g| g.style.as_str()).collect();
+    assert_eq!(styles, ["bob", "brow_full", "lashes"]);
+    assert_eq!(doc.hair.groups[0].material.redness, 0.8);
+    assert_eq!(doc.hair.groups[1].shape.density, 0.7);
+    assert_eq!(doc.hair.groups[2].shape.length, 1.2);
+    assert_eq!(doc.identity, s.document().identity);
+    assert_eq!(doc.sculpt, s.document().sculpt);
+
+    let bald = json!({ "hair_style": "none", "brow_style": "none", "lash_length": 0.0 });
+    assert!(project::decode(s.model(), &as_format_1(&s, bald)).unwrap().0.hair.groups.is_empty());
 }

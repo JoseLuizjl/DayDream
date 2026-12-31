@@ -1,6 +1,7 @@
 //! The immutable head model: topology, bases, rig handles and accessories.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,9 @@ use crate::appearance::Appearance;
 use crate::asset::Pack;
 use crate::document::Configuration;
 use crate::error::{Error, Result};
+use crate::groom::area::Beds;
+use crate::groom::field::{Field, exterior};
+use crate::groom::styles::Choice;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ParameterInfo {
@@ -125,25 +129,12 @@ pub struct Strands {
     pub width: Vec<f32>,
 }
 
-/// A hairstyle in template space, carried by scalp control vertices.
-pub struct Hairstyle {
-    pub id: String,
-    pub label: String,
-    pub points_per_strand: usize,
-    pub points: Vec<Vec3>,
-    /// How buried each point is in the hair volume.
-    pub occlusion: Vec<u8>,
-    pub width: Vec<f32>,
-    pub control: Vec<[u8; 8]>,
-    pub weight: Vec<[u8; 8]>,
-    pub control_vertex: Vec<u16>,
-}
-
 pub struct Preset {
     pub id: String,
     pub label: String,
     pub components: Vec<f32>,
     pub appearance: Appearance,
+    pub hair: Choice,
 }
 
 /// Vertices as drawn: a blend of two model vertices plus a texture coordinate.
@@ -188,7 +179,10 @@ pub struct Model {
     pub scalp: Vec<u8>,
     pub strands: Vec<Strands>,
     pub presets: Vec<Preset>,
-    pub hairstyles: Vec<Hairstyle>,
+    /// Skin vertices spread over the surface that carry guides with them.
+    pub anchors: Vec<u16>,
+    skin_field: OnceLock<Field>,
+    pub(crate) beds: Beds,
     pub render: RenderVertices,
     pub configurations: [ConfigurationIndex; 3],
     pub part_index: Vec<Vec<[u16; 3]>>,
@@ -261,11 +255,12 @@ impl Model {
             .presets
             .into_iter()
             .enumerate()
-            .map(|(k, p)| {
-                let appearance = serde_json::from_value(serde_json::Value::Object(p.appearance))
-                    .map_err(|e| Error::Asset("head.dda".into(), format!("preset {}: {e}", p.id)))?;
+            .map(|(k, mut p)| {
+                let bad = |e: serde_json::Error| Error::Asset("head.dda".into(), format!("preset {}: {e}", p.id));
+                let hair = Choice::take(&mut p.appearance).map_err(bad)?;
+                let appearance = serde_json::from_value(serde_json::Value::Object(p.appearance)).map_err(bad)?;
                 let row = coefficients[k * components..(k + 1) * components].to_vec();
-                Ok(Preset { id: p.id, label: p.label, components: row, appearance })
+                Ok(Preset { id: p.id, label: p.label, components: row, appearance, hair })
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -290,16 +285,8 @@ impl Model {
         let eyes = vec3(pack.rows("eye.center")?);
         let (neighbor_start, neighbor) = adjacency(positions.len(), &triangles);
         let left_share = positions.iter().map(|p| smoothstep(-0.008, 0.008, p.x)).collect();
-        let mut hairstyles = Vec::new();
-        let mut files = std::fs::read_dir(directory.join("hair"))?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        files.sort();
-        for path in files.into_iter().filter(|p| p.extension().is_some_and(|e| e == "dda")) {
-            hairstyles.push(load_hair(&path.display().to_string(), &read(path)?)?);
-        }
 
-        let model = Self {
+        let mut model = Self {
             directory: directory.to_owned(),
             mirror: pack.array("mirror")?,
             triangle_part: pack.array("triangle_part")?,
@@ -321,7 +308,9 @@ impl Model {
             scalp: pack.array("scalp")?,
             strands,
             presets,
-            hairstyles,
+            anchors: Vec::new(),
+            skin_field: OnceLock::new(),
+            beds: Beds::default(),
             render: RenderVertices {
                 a: pack.array("render.a")?,
                 b: pack.array("render.b")?,
@@ -340,6 +329,7 @@ impl Model {
         if model.positions.len() != meta.vertices || model.render.a.len() != meta.render_vertices {
             return Err(Error::Asset("head.dda".into(), "vertex counts do not match the header".into()));
         }
+        model.anchors = spread(&model.positions, &exterior(&model), ANCHORS);
         Ok(model)
     }
 
@@ -376,8 +366,9 @@ impl Model {
         found.map(|i| i as u8).ok_or_else(|| Error::unknown("region", id, valid()))
     }
 
-    pub fn hairstyle(&self, id: &str) -> Option<&Hairstyle> {
-        self.hairstyles.iter().find(|h| h.id == id)
+    /// Distance to the skin of the template head.
+    pub fn skin_field(&self) -> &Field {
+        self.skin_field.get_or_init(|| Field::new(self, &self.positions))
     }
 
     pub fn is_skin(&self, triangle: usize) -> bool {
@@ -385,34 +376,20 @@ impl Model {
     }
 }
 
-fn load_hair(name: &str, bytes: &[u8]) -> Result<Hairstyle> {
-    #[derive(Deserialize)]
-    struct HairMeta {
-        id: String,
-        label: String,
-        points: usize,
-        min: [f32; 3],
-        max: [f32; 3],
+const ANCHORS: usize = 200;
+
+/// A subset of vertices, each as far as possible from those before it.
+fn spread(p: &[Vec3], from: &[u16], count: usize) -> Vec<u16> {
+    let mut away = vec![f32::MAX; from.len()];
+    let mut out = Vec::with_capacity(count);
+    let mut next = 0;
+    while out.len() < count.min(from.len()) {
+        out.push(from[next]);
+        let at = p[from[next] as usize];
+        away.iter_mut().zip(from).for_each(|(d, v)| *d = d.min(p[*v as usize].distance_squared(at)));
+        next = (0..from.len()).max_by(|a, b| away[*a].total_cmp(&away[*b])).unwrap_or(0);
     }
-    let pack = Pack::parse(name, bytes)?;
-    let meta: HairMeta = pack.meta()?;
-    let (lo, hi) = (Vec3::from(meta.min), Vec3::from(meta.max));
-    let points = pack
-        .rows::<u16, 3>("points")?
-        .into_iter()
-        .map(|q| lo + (hi - lo) * Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32) / 65535.0)
-        .collect();
-    Ok(Hairstyle {
-        id: meta.id,
-        label: meta.label,
-        points_per_strand: meta.points,
-        points,
-        occlusion: pack.array("occlusion")?,
-        width: pack.array("width")?,
-        control: pack.rows("control")?,
-        weight: pack.rows("weight")?,
-        control_vertex: pack.array("control_vertex")?,
-    })
+    out
 }
 
 fn adjacency(count: usize, triangles: &[[u16; 3]]) -> (Vec<u32>, Vec<u16>) {

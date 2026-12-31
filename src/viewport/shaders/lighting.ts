@@ -1,24 +1,63 @@
 export const MAX_LIGHTS = 4;
 
-/**
- * Lights are spherical Gaussian lobes, so softboxes of any size have closed
- * form diffuse and specular responses and no environment map is needed.
- * Irradiance fit: Stephen Hill, "SG Irradiance"; scattering by widening each
- * color channel's lobe: Matt Pettineo, "Approximating Subsurface Scattering
- * With Spherical Gaussians".
- */
-export const lighting = /* glsl */ `
+/** Meters covered by the depth range of the key light's shadow camera. */
+export const SHADOW_DEPTH = 1.55;
+
+/** Lights and sky; also usable in vertex shaders. */
+export const lamps = /* glsl */ `
 uniform int uLightCount;
 uniform vec3 uLightDir[${MAX_LIGHTS}];
 uniform vec3 uLightColor[${MAX_LIGHTS}];
 uniform float uLightSharp[${MAX_LIGHTS}];
 uniform vec3 uSky;
 uniform vec3 uGround;
+uniform vec3 uUp;
+uniform int uShadowTaps;
+
+vec3 skyColor(vec3 d) {
+  return mix(uGround, uSky, smoothstep(-0.9, 0.9, dot(d, uUp)));
+}
+`;
+
+/** Noise and output of a fragment. */
+export const pixel = /* glsl */ `
 uniform float uExposure;
+uniform float uNoise;
+
+/** Interleaved gradient noise that changes with every accumulated image. */
+float pixelNoise() {
+  return fract(52.9829189 * fract(dot(gl_FragCoord.xy + uNoise * 5.588238, vec2(0.06711056, 0.00583715))));
+}
+
+/**
+ * Exposed radiance squeezed into 0..1, so that averaging samples does not let
+ * single bright ones win. The display pass undoes it before tone mapping.
+ */
+vec3 present(vec3 c) {
+  c = max(c * uExposure, 0.0);
+  return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+`;
+
+/**
+ * Lights are spherical Gaussian lobes, so softboxes of any size have closed
+ * form diffuse and specular responses and no environment map is needed.
+ * Irradiance fit: Stephen Hill, "SG Irradiance"; scattering by widening each
+ * color channel's lobe: Matt Pettineo, "Approximating Subsurface Scattering
+ * With Spherical Gaussians".
+ *
+ * Hair shadows are deep opacity maps (Yuksel and Keyser 2008): four layers
+ * behind the first hair seen from the light count the hairs in between.
+ */
+export const lighting = /* glsl */ `
+${lamps}
+${pixel}
 uniform highp sampler2D uShadowMap;
+uniform highp sampler2D uHairFront;
+uniform highp sampler2D uHairLayers;
+uniform int uHairCasts;
 uniform mat4 uShadowMatrix;
 uniform float uShadowTexel;
-uniform int uShadowTaps;
 
 float lobeIrradiance(float mu, float lambda) {
   float eml = exp(-lambda);
@@ -32,10 +71,6 @@ float lobeIrradiance(float mu, float lambda) {
   float n = x0 + x1;
   float y = abs(x0) <= x1 ? n * n / x : clamp(mu, 0.0, 1.0);
   return max(scale * y + bias, 0.0);
-}
-
-vec3 skyColor(vec3 d) {
-  return mix(uGround, uSky, smoothstep(-0.9, 0.9, d.y));
 }
 
 float ggx(float nh, float a2) {
@@ -70,30 +105,49 @@ const vec2 DISC[16] = vec2[16](
   vec2(0.443, -0.975), vec2(0.537, -0.474), vec2(-0.265, -0.419), vec2(0.792, 0.191),
   vec2(-0.242, 0.997), vec2(-0.814, 0.914), vec2(0.200, 0.786), vec2(0.144, -0.141));
 
-float keyShadow(vec3 world, vec3 n, float radius) {
+mat2 discSpin() {
+  float angle = 6.2831853 * pixelNoise();
+  return mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
+}
+
+/** Share of the key light that the head lets through. */
+float headShadow(vec3 world, vec3 n, float radius) {
   if (uShadowTaps == 0) return 1.0;
-  vec4 q = uShadowMatrix * vec4(world + n * 0.0012, 1.0);
-  vec3 s = q.xyz * 0.5 + 0.5;
+  vec3 s = (uShadowMatrix * vec4(world + n * 0.0012, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
-  float angle = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  mat2 spin = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
+  mat2 spin = discSpin();
   float lit = 0.0;
   for (int i = 0; i < uShadowTaps; i++) {
     vec2 at = s.xy + spin * DISC[i] * uShadowTexel * radius;
-    lit += step(s.z - 0.0016, texture(uShadowMap, at).r);
+    lit += step(s.z - 0.0016, textureLod(uShadowMap, at, 0.0).r);
   }
   return lit / float(uShadowTaps);
 }
 
-/** Filmic curve that keeps highlights on skin from turning yellow. */
-vec3 present(vec3 c) {
-  c *= uExposure;
-  vec3 x = c * 0.92;
-  float peak = max(x.r, max(x.g, x.b));
-  vec3 curve = (x * (2.35 * x + 0.10)) / (x * (2.18 * x + 0.62) + 0.13);
-  float mapped = (peak * (2.35 * peak + 0.10)) / (peak * (2.18 * peak + 0.62) + 0.13);
-  vec3 hue = x * (mapped / max(peak, 1e-4));
-  c = clamp(mix(hue, curve, 0.62), 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+/** Drawn hairs between a point and the key light. */
+float hairAhead(vec3 world, float radius, float bias) {
+  if (uHairCasts == 0) return 0.0;
+  vec3 s = (uShadowMatrix * vec4(world, 1.0)).xyz * 0.5 + 0.5;
+  if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 0.0;
+  mat2 spin = discSpin();
+  int taps = max(uShadowTaps / 2, 3);
+  float total = 0.0;
+  for (int i = 0; i < taps; i++) {
+    vec2 at = s.xy + spin * DISC[i] * uShadowTexel * radius;
+    float behind = (s.z - textureLod(uHairFront, at, 0.0).r) * ${SHADOW_DEPTH.toFixed(2)} - bias;
+    if (behind <= 0.0) continue;
+    vec4 layer = textureLod(uHairLayers, at, 0.0);
+    total += behind < 0.003 ? layer.x * behind / 0.003
+      : behind < 0.010 ? mix(layer.x, layer.y, (behind - 0.003) / 0.007)
+      : behind < 0.028 ? mix(layer.y, layer.z, (behind - 0.010) / 0.018)
+      : mix(layer.z, layer.w, clamp((behind - 0.028) / 0.050, 0.0, 1.0));
+  }
+  return total / float(taps);
+}
+
+/** Key light on anything but hair: shaded by the head and by hair. */
+float keyShadow(vec3 world, vec3 n, float radius) {
+  if (uShadowTaps == 0) return 1.0;
+  return headShadow(world, n, radius) * exp(-1.1 * hairAhead(world, radius * 0.8, 0.0006));
 }
 `;

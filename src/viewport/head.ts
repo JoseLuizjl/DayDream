@@ -3,7 +3,7 @@ import {
   RGBAFormat, ShaderMaterial, Texture, Vector2, Vector3, Vector4, type IUniform, CustomBlending, OneFactor, AddEquation,
 } from "three";
 import type { Bundle, GeometryPacket } from "../backend/bundle";
-import type { Appearance, Configuration, Shading, Snapshot } from "../backend/types";
+import type { Appearance, Configuration, Shading, Snapshot, Vec3 } from "../backend/types";
 import { MAX_SHAPES } from "./shaders/deform";
 import { corneaFragment, eyeFragment, eyeVertex } from "./shaders/eye";
 import { mouthFragment, mouthVertex } from "./shaders/mouth";
@@ -15,7 +15,6 @@ export interface ModelMeta {
   shapes: string[];
   morphWidth: number;
   morphRows: number;
-  strands: { id: string; kind: "lashes" | "brows"; strands: number; points: number }[];
   handles: { id: string; vertex: number }[];
 }
 
@@ -32,6 +31,12 @@ const CONFIGURATIONS: Configuration[] = ["head", "head_neck", "head_shoulders"];
 const CLAY = new Color(0.50, 0.475, 0.455);
 const CLAY_DARK = new Color(0.115, 0.115, 0.12);
 
+/** Color of short hair on the skin, and how much of the skin it covers. */
+export interface Undercoat {
+  cover: number;
+  color: Vec3;
+}
+
 /** Skin, eyes and mouth. Geometry arrives from the core; the GPU poses it. */
 export class HeadMesh {
   readonly group = new Group();
@@ -42,6 +47,9 @@ export class HeadMesh {
 
   private readonly position: BufferAttribute;
   private readonly normal: BufferAttribute;
+  /** Light the hair lets through to each vertex: mean and direction. */
+  private readonly hair: BufferAttribute;
+  private shades: Uint8Array[] = [];
   private readonly byModel: Uint32Array;
   private readonly modelStart: Uint32Array;
   private readonly cut: number[] = [];
@@ -52,7 +60,7 @@ export class HeadMesh {
   private readonly corneas: Mesh[] = [];
   private readonly mouth: ShaderMaterial[] = [];
   private readonly wires: LineSegments;
-  private readonly parts: { skin: Mesh; bust: Mesh; cap: Mesh; shadowSkin: Mesh; shadowBust: Mesh };
+  private readonly parts: { skin: Mesh; bust: Mesh; cap: Mesh; depthSkin: Mesh; depthBust: Mesh; shadowSkin: Mesh; shadowBust: Mesh };
   private readonly a: Uint16Array;
   private readonly b: Uint16Array;
   private readonly t: Float32Array;
@@ -111,7 +119,9 @@ export class HeadMesh {
       }
       return new BufferAttribute(out, size, !(source instanceof Float32Array));
     };
+    this.hair = new BufferAttribute(new Uint8Array(count * 4).map((_, i) => (i % 4 ? 128 : 255)), 4, true);
     const shared = {
+      aHair: this.hair,
       position: this.position,
       normal: this.normal,
       uv: new BufferAttribute(model.f32("uv"), 2),
@@ -136,7 +146,7 @@ export class HeadMesh {
       ...lights, ...this.morph, ...clay,
       uTissue: { value: maps[0] }, uSurface: { value: maps[1] }, uNormalMap: { value: maps[2] }, uPores: { value: textures.pores },
       uMelanin: { value: 0 }, uBlood: { value: 0 }, uCarotene: { value: 0 }, uVariation: { value: 1 }, uFreckles: { value: 0 }, uDetail: { value: 1 },
-      uGloss: { value: 0.5 }, uLipColor: { value: 0.5 }, uHairColor: { value: new Vector3() }, uScalp: { value: 0 }, uMouthOpen: { value: 0 }, uPoreLevel: { value: 1 },
+      uGloss: { value: 0.5 }, uLipColor: { value: 0.5 }, uHairColor: { value: new Vector3() }, uScalp: { value: 0 }, uPeltColor: { value: new Vector3() }, uPelt: { value: 0 }, uMouthOpen: { value: 0 }, uPoreLevel: { value: 1 },
     });
     // Pushed back so wireframe lines sit on top.
     const offset = { polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 };
@@ -144,6 +154,7 @@ export class HeadMesh {
     this.bust = material(skinVertex, skinFragment, skinUniforms(textures.bust), offset);
     const cap = material(capVertex, capFragment, { ...lights, ...this.morph }, offset);
     const depth = material(depthVertex, depthFragment, this.morph, { side: DoubleSide });
+    const before = material(depthVertex, depthFragment, this.morph, { polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 2, side: DoubleSide, colorWrite: false });
 
     const add = (geometry: BufferGeometry, m: ShaderMaterial, to = this.group) => {
       const mesh = new Mesh(geometry, m);
@@ -157,9 +168,16 @@ export class HeadMesh {
       skin: add(first("skin"), this.skin),
       bust: add(first("bust"), this.bust),
       cap: add(first("cap"), cap),
+      depthSkin: add(first("skin"), before),
+      depthBust: add(first("bust"), before),
       shadowSkin: add(first("skin"), depth, this.shadow),
       shadowBust: add(first("bust"), depth, this.shadow),
     };
+
+    // Skin is expensive. Its depth and then hair come first, so that only
+    // the skin that stays visible is shaded.
+    this.parts.depthSkin.renderOrder = this.parts.depthBust.renderOrder = -1;
+    this.parts.skin.renderOrder = this.parts.bust.renderOrder = 1;
 
     ["l", "r"].forEach((side, k) => {
       const uniforms: Uniforms = {
@@ -188,6 +206,26 @@ export class HeadMesh {
     this.wires.frustumCulled = false;
     this.wires.visible = false;
     this.group.add(this.wires);
+  }
+
+  /** Hair over the skin, one array per dense group. */
+  setShades(shades: Uint8Array[]) {
+    if (shades.length === this.shades.length && shades.every((s, i) => s === this.shades[i])) return;
+    this.shades = shades;
+    const out = this.hair.array;
+    for (let i = 0; i < this.a.length; i++) {
+      const [a, b, t] = [this.a[i] * 4, this.b[i] * 4, this.t[i]];
+      const open = [1, 0, 0, 0];
+      for (const s of shades) {
+        const at = (k: number) => s[a + k] + (s[b + k] - s[a + k]) * t;
+        const mean = at(0) / 255;
+        for (let k = 1; k < 4; k++) open[k] = open[k] * mean + (at(k) - 128) * open[0];
+        open[0] *= mean;
+      }
+      out[i * 4] = Math.round(open[0] * 255);
+      for (let k = 1; k < 4; k++) out[i * 4 + k] = Math.min(255, Math.max(0, Math.round(128 + open[k])));
+    }
+    this.hair.needsUpdate = true;
   }
 
   /** Copy a geometry packet into the vertex buffers, touching only what moved. */
@@ -273,7 +311,8 @@ export class HeadMesh {
     });
   }
 
-  setAppearance(s: Snapshot, scalp: number) {
+  /** `scalp` and `pelt` tint the skin below dense hair and fur. */
+  setAppearance(s: Snapshot, scalp: Undercoat, pelt: Undercoat) {
     const look: Appearance = s.document.appearance;
     for (const m of [this.skin, this.bust]) {
       const u = m.uniforms;
@@ -285,8 +324,10 @@ export class HeadMesh {
       u.uDetail.value = look.skin_detail;
       u.uGloss.value = look.skin_gloss;
       u.uLipColor.value = look.lip_color;
-      u.uScalp.value = scalp;
-      (u.uHairColor.value as Vector3).fromArray(s.hairColor);
+      u.uScalp.value = scalp.cover;
+      (u.uHairColor.value as Vector3).fromArray(scalp.color);
+      u.uPelt.value = pelt.cover;
+      (u.uPeltColor.value as Vector3).fromArray(pelt.color);
     }
     for (const m of this.eyeMaterials) {
       (m.uniforms.uIrisOuter.value as Vector3).fromArray(s.iris[0]);
@@ -299,9 +340,9 @@ export class HeadMesh {
   setConfiguration(c: Configuration) {
     if (c === this.configuration && this.wires.geometry.index) return;
     this.configuration = c;
-    const { skin, bust, cap, shadowSkin, shadowBust } = this.parts;
-    skin.geometry = shadowSkin.geometry = this.surfaces.get(`${c}.skin`)!;
-    bust.geometry = shadowBust.geometry = this.surfaces.get(`${c}.bust`)!;
+    const { skin, bust, cap, depthSkin, depthBust, shadowSkin, shadowBust } = this.parts;
+    skin.geometry = depthSkin.geometry = shadowSkin.geometry = this.surfaces.get(`${c}.skin`)!;
+    bust.geometry = depthBust.geometry = shadowBust.geometry = this.surfaces.get(`${c}.bust`)!;
     cap.geometry = this.surfaces.get(`${c}.cap`)!;
     this.wires.geometry = this.edges(c);
   }

@@ -1,22 +1,47 @@
 import { Vector3 } from "three";
 import { api } from "../backend/api";
-import type { Brush, BrushTool, Hit, Vec3 } from "../backend/types";
+import type { Brush, BrushTool, GroomBrush, GroomTool, Hit, Ray, Vec3 } from "../backend/types";
 import { cameraMoved, changeView, currentViewport, send } from "../state/editor";
-import { get, notify, set, type Tool } from "../state/store";
+import { get, hairGroup, notify, set, type Tool } from "../state/store";
 
 const BRUSHES: ReadonlySet<Tool> = new Set<Tool>(["grab", "pinch", "inflate", "smooth", "restore"]);
 export const isBrush = (tool: Tool): tool is BrushTool => BRUSHES.has(tool);
+export const groomTool = (tool: Tool) => (tool.startsWith("hair:") ? (tool.slice(5) as GroomTool) : null);
+
+/** Brushes that act along the stroke; the others build up over time. */
+const DRAGGED: ReadonlySet<string> = new Set<Tool>(["grab", "hair:comb", "hair:part"]);
 
 type Gesture =
   | { kind: "orbit" | "pan"; x: number; y: number }
   | { kind: "handle"; from: Vector3; x: number; y: number }
-  | { kind: "stroke"; x: number; y: number; last: number; timer: number };
+  | Stroke;
+
+interface Stroke {
+  kind: "stroke";
+  x: number;
+  y: number;
+  /** Time up to which the brush has acted. */
+  last: number;
+  released: number;
+  timer: number;
+  dabs: number;
+  /** The core has not started this stroke, or found nothing to edit. */
+  idle: boolean;
+  move: (ray: Ray, frames: number) => Promise<ArrayBuffer>;
+}
+
+const NOTHING = () => Promise.resolve(new ArrayBuffer(0));
 
 function brush(): Brush {
   const s = get();
   const tool = s.tool as BrushTool;
   const signed = tool === "pinch" || tool === "inflate";
   return { tool, radius: s.radius, strength: signed && s.inverted ? -s.strength : s.strength, symmetric: s.symmetric, hardness: s.hardness };
+}
+
+function groomBrush(tool: GroomTool, reverse: boolean): GroomBrush {
+  const s = get();
+  return { tool, radius: s.groomRadius, strength: s.groomStrength, invert: s.groomInverted !== reverse, symmetric: s.symmetric };
 }
 
 /** Pointer handling for the viewport. Returns a cleanup function. */
@@ -53,13 +78,25 @@ export function attachPointer(surface: HTMLElement): () => void {
     picking = false;
   };
 
-  const stroke = (g: Extract<Gesture, { kind: "stroke" }>) => {
+  const stroke = (g: Stroke) => {
     const view = currentViewport();
     if (!view) return;
-    const now = performance.now();
-    const frames = (now - g.last) / (1000 / 60);
-    g.last = now;
-    void send(() => api.moveStroke(view.rayAt(g.x, g.y), frames), "live", false);
+    g.dabs++;
+    void send(() => {
+      if (g.idle) return NOTHING();
+      // Measured here because a waiting dab may stand for several.
+      const now = Math.min(performance.now(), g.released);
+      const frames = (now - g.last) / (1000 / 60);
+      g.last = now;
+      return g.move(view.rayAt(g.x, g.y), frames);
+    }, "live", false);
+  };
+
+  const startStroke = (x: number, y: number, move: Stroke["move"]): Stroke => {
+    const g: Stroke = { kind: "stroke", x, y, last: performance.now(), released: Infinity, timer: 0, dabs: 0, idle: false, move };
+    if (!DRAGGED.has(get().tool)) g.timer = window.setInterval(() => stroke(g), 1000 / 60);
+    gesture = g;
+    return g;
   };
 
   const down = async (e: PointerEvent) => {
@@ -97,16 +134,32 @@ export function attachPointer(surface: HTMLElement): () => void {
       const hit = await api.pick(ray).catch(() => null);
       if (press !== mine) return;
       if (hit) {
-        const g: Extract<Gesture, { kind: "stroke" }> = { kind: "stroke", x, y, last: performance.now(), timer: 0 };
-        // Brushes other than grab keep building up while the pointer rests.
-        if (tool !== "grab") g.timer = window.setInterval(() => stroke(g), 1000 / 60);
-        gesture = g;
+        startStroke(x, y, api.moveStroke);
         await send(async () => {
           await api.beginStroke(chosen, ray);
           return new ArrayBuffer(0);
         });
         return;
       }
+    }
+    const groom = groomTool(tool);
+    const group = hairGroup();
+    if (groom && group) {
+      const chosen = groomBrush(groom, e.shiftKey);
+      const ray = view.rayAt(x, y);
+      // Moves wait in the queue behind the start, so a quick stroke counts
+      // even when it is over before the core has answered.
+      const g = startStroke(x, y, api.moveGroom);
+      g.idle = true;
+      await send(async () => {
+        g.idle = (await api.beginGroom(group.id, chosen, ray)) === null;
+        return new ArrayBuffer(0);
+      });
+      if (!g.idle) return;
+      clearInterval(g.timer);
+      if (press !== mine) return;
+      gesture = { kind: "orbit", x: g.x, y: g.y };
+      return;
     }
     gesture = { kind: "orbit", x, y };
   };
@@ -116,13 +169,15 @@ export function attachPointer(surface: HTMLElement): () => void {
     if (!view) return;
     const [x, y] = at(e);
     if (!gesture) {
-      if (isBrush(get().tool)) void hover(x, y);
+      const { tool, groomRadius } = get();
+      if (isBrush(tool)) void hover(x, y);
+      if (groomTool(tool)) view.setGroomCursor({ x, y, radius: groomRadius / 1000 });
       const over = view.handleAt(x, y);
       if (over !== view.overlay.hover) {
         view.overlay.hover = over;
         view.invalidate();
       }
-      surface.style.cursor = over || view.gizmoAt(x, y) ? "pointer" : isBrush(get().tool) ? "crosshair" : "default";
+      surface.style.cursor = over || view.gizmoAt(x, y) ? "pointer" : isBrush(tool) || groomTool(tool) ? "crosshair" : "default";
       return;
     }
     if (gesture.kind === "handle") {
@@ -131,8 +186,9 @@ export function attachPointer(surface: HTMLElement): () => void {
     } else if (gesture.kind === "stroke") {
       gesture.x = x;
       gesture.y = y;
-      if (get().tool === "grab") stroke(gesture);
-      else void hover(x, y);
+      if (DRAGGED.has(get().tool)) stroke(gesture);
+      if (groomTool(get().tool)) view.setGroomCursor({ x, y, radius: get().groomRadius / 1000 });
+      else if (get().tool !== "grab") void hover(x, y);
     } else {
       const [dx, dy] = [x - gesture.x, y - gesture.y];
       gesture.x = x;
@@ -150,12 +206,16 @@ export function attachPointer(surface: HTMLElement): () => void {
     const ended = gesture;
     gesture = null;
     if (!ended || !view) return;
-    if (ended.kind === "stroke") clearInterval(ended.timer);
+    if (ended.kind === "stroke") {
+      clearInterval(ended.timer);
+      ended.released = performance.now();
+      if (ended.timer && !ended.dabs) stroke(ended);
+    }
     if (ended.kind === "handle" || ended.kind === "stroke") {
       view.overlay.active = null;
-      void send(() => api.endEdit(true));
+      void send(() => (ended.kind === "stroke" && ended.idle ? NOTHING() : api.endEdit(true)));
       const [x, y] = at(e);
-      if (ended.kind === "stroke") void hover(x, y);
+      if (ended.kind === "stroke" && isBrush(get().tool)) void hover(x, y);
     }
   };
 
@@ -164,6 +224,7 @@ export function attachPointer(surface: HTMLElement): () => void {
     const view = currentViewport();
     if (!gesture && view) {
       view.overlay.hover = null;
+      view.setGroomCursor(null);
       cursor(null);
     }
   };
@@ -175,6 +236,12 @@ export function attachPointer(surface: HTMLElement): () => void {
       set((s) => ({ radius: Math.round(Math.min(max, Math.max(min, s.radius * 1.12 ** (-e.deltaY / 100))) * 10) / 10 }));
       const [x, y] = at(e);
       return void hover(x, y);
+    }
+    if (e.ctrlKey && groomTool(get().tool)) {
+      const { min, max } = get().catalog!.hair.brushRadius;
+      set((s) => ({ groomRadius: Math.round(Math.min(max, Math.max(min, s.groomRadius * 1.12 ** (-e.deltaY / 100))) * 10) / 10 }));
+      const [x, y] = at(e);
+      return currentViewport()?.setGroomCursor({ x, y, radius: get().groomRadius / 1000 });
     }
     currentViewport()?.camera.zoom(e.deltaY / 100);
     currentViewport()?.invalidate();

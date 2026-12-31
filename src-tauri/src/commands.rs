@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use daydream_core::command::RigTarget;
+use daydream_core::groom::brush::GroomBrush;
 use daydream_core::pick::{Hit, Ray};
 use daydream_core::sculpt::Brush;
 use daydream_core::view::ViewPatch;
@@ -13,7 +14,7 @@ use percent_encoding::percent_decode_str;
 use tauri::State;
 use tauri::ipc::{InvokeBody, Request, Response};
 
-use crate::app::App;
+use crate::app::{App, lock};
 
 pub type Shared<'a> = State<'a, Arc<App>>;
 pub type Packet = Result<Response, String>;
@@ -37,9 +38,38 @@ pub fn model_bundle(app: Shared) -> Response {
 }
 
 #[tauri::command(async)]
-pub fn hair_bundle(app: Shared, id: String) -> Packet {
-    let model = app.lock().model().clone();
-    scene::hair_bundle(&model, &id).map(Response::new).map_err(|e| e.to_string())
+pub fn hair_bundle(app: Shared, id: String, draft: bool) -> Packet {
+    // Building strands takes a while; work on a copy so editing can continue.
+    let (model, group) = {
+        let s = app.lock();
+        (s.model().clone(), s.document().hair.group(&id).map_err(|e| e.to_string())?.clone())
+    };
+    Ok(Response::new(scene::hair_bundle(&model, &group, draft)))
+}
+
+/// Advance the hair motion preview and answer with the guides to draw.
+#[tauri::command(async)]
+pub fn hair_frame(app: Shared, dt: f32) -> Response {
+    let mut live = lock(&app.hair);
+    let next = app.lock().hair_input(live.revision());
+    Response::new(live.frame(next, dt))
+}
+
+/// Make the hair as it hangs in the motion preview the groomed shape.
+#[tauri::command(async)]
+pub fn keep_hair(app: Shared) -> Packet {
+    let shapes = {
+        let mut live = lock(&app.hair);
+        let next = app.lock().hair_input(live.revision());
+        if let Some(next) = next {
+            live.update(next);
+        }
+        live.shapes()
+    };
+    if shapes.is_empty() {
+        return Err("no hair is moving; turn on simulation first".into());
+    }
+    edit(&app, |s| s.keep_hair(&shapes, Origin::Interface))
 }
 
 #[tauri::command(async)]
@@ -107,6 +137,16 @@ pub fn begin_stroke(app: Shared, brush: Brush, ray: Ray) -> Result<Option<Hit>, 
 #[tauri::command(async)]
 pub fn move_stroke(app: Shared, ray: Ray, frames: f32) -> Packet {
     edit(&app, |s| s.move_stroke(ray, frames))
+}
+
+#[tauri::command(async)]
+pub fn begin_groom(app: Shared, group: String, brush: GroomBrush, ray: Ray) -> Result<Option<Vec3>, String> {
+    app.lock().begin_groom(&group, brush, ray).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn move_groom(app: Shared, ray: Ray, frames: f32) -> Packet {
+    edit(&app, |s| s.move_groom(ray, frames))
 }
 
 #[tauri::command(async)]

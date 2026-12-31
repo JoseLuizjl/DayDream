@@ -32,11 +32,14 @@ The token is stored in the user's settings file in plain text. Any program runni
 | `move_rig_handles` | Drag handles, for shape or for expression |
 | `sculpt`, `set_sculpt_layer` | Brush strokes; hide, fade or clear the layer |
 | `set_expression` | Presets, single weights, gaze |
-| `set_appearance` | Skin, eyes, brows, lashes, hair |
+| `set_appearance` | Skin and eyes |
+| `set_hairstyle`, `remove_hair` | Choose a preset for the scalp, brows, lashes, beard, body or fur; add or remove groups |
+| `set_hair` | Shape, material and physics of a group |
+| `groom_hair`, `settle_hair`, `reset_hair` | Brush strokes; let hair fall and keep the result; return to the preset |
 | `edit_character` | Several edits as one undo step |
 | `begin_group`, `end_group` | One undo step across several calls, kept or discarded |
 | `undo`, `redo` | Shared history |
-| `set_view`, `capture_viewport` | Camera, light, shading; PNG of the result |
+| `set_view`, `capture_viewport` | Camera, light, shading, hair motion preview; PNG of the result, optionally in film quality |
 | `list_projects`, `save_project`, `open_project`, `export_glb` | Files |
 
 Lengths are millimeters and angles are degrees. +x is the character's left, +y is up and +z points out of the face.

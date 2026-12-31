@@ -12,6 +12,9 @@ use crate::document::{Configuration, Document, Expression, Identity, Sculpt};
 use crate::error::{Error, Result, check_range};
 use crate::evaluate::Evaluator;
 use crate::expression::{self, GAZE_PITCH, GAZE_YAW};
+use crate::groom::edit::{self, GroomStroke, Ground, Settle};
+use crate::groom::field::Field;
+use crate::groom::{Groom, GroupPatch, styles};
 use crate::model::{Model, Side};
 use crate::sculpt::{self, Stroke, Surface, Tool, limit};
 use crate::solver::{self, Goal};
@@ -124,6 +127,38 @@ pub enum Command {
     SetAppearance {
         changes: AppearancePatch,
     },
+    /// Replace the hair of the areas a style covers. Color carries over.
+    SetHairstyle {
+        style: String,
+    },
+    /// Add a style on top of the present hair.
+    AddHair {
+        style: String,
+    },
+    /// Remove one group, all groups of an area, or "all".
+    RemoveHair {
+        group: String,
+    },
+    /// Change settings of one group, of an area, or of "all".
+    SetHair {
+        group: String,
+        changes: Box<GroupPatch>,
+    },
+    /// Comb, cut, grow and shape hair with brush strokes.
+    GroomHair {
+        group: String,
+        strokes: Vec<GroomStroke>,
+    },
+    /// Let hair fall under gravity and wind and keep the result.
+    SettleHair {
+        group: String,
+        #[serde(flatten)]
+        settle: Settle,
+    },
+    /// Return groomed hair to its preset shape, keeping its settings.
+    ResetHair {
+        group: String,
+    },
 }
 
 fn one() -> f32 {
@@ -149,7 +184,9 @@ impl Command {
             Self::MoveHandles { target: RigTarget::Shape, .. } => "Move rig handle".into(),
             Self::MoveHandles { .. } => "Pose rig handle".into(),
             Self::SetExpression { .. } => "Expression".into(),
-            Self::ApplyExpressionPreset { preset, .. } => format!("Expression: {}", preset.replace('_', " ")),
+            Self::ApplyExpressionPreset { preset, .. } => {
+                format!("Expression: {}", preset.replace('_', " "))
+            }
             Self::SetGaze { .. } => "Gaze".into(),
             Self::ResetExpression => "Reset expression".into(),
             Self::Sculpt { strokes } => match strokes.first() {
@@ -159,6 +196,17 @@ impl Command {
             Self::SetSculptLayer { .. } => "Sculpt layer".into(),
             Self::ClearSculpt { .. } => "Clear sculpt".into(),
             Self::SetAppearance { .. } => "Appearance".into(),
+            Self::SetHairstyle { style } | Self::AddHair { style } => {
+                styles::find(style).map_or_else(|_| "Hairstyle".into(), |s| s.label.to_owned())
+            }
+            Self::RemoveHair { .. } => "Remove hair".into(),
+            Self::SetHair { changes, .. } => changes.label(),
+            Self::GroomHair { strokes, .. } => match strokes.first() {
+                Some(s) => s.brush.tool.label(),
+                None => "Groom hair".into(),
+            },
+            Self::SettleHair { .. } => "Settle hair".into(),
+            Self::ResetHair { .. } => "Reset hair".into(),
         }
     }
 
@@ -245,6 +293,44 @@ impl Command {
                 next.validate(model)?;
                 doc.appearance = next;
             }
+            Self::SetHairstyle { style } => edit::set_style(model, &mut doc.hair, style)?,
+            Self::AddHair { style } => edit::add_style(model, &mut doc.hair, style)?,
+            Self::RemoveHair { group } => {
+                let gone = doc.hair.select(group)?;
+                let mut k = 0;
+                doc.hair.groups.retain(|_| {
+                    k += 1;
+                    !gone.contains(&(k - 1))
+                });
+            }
+            Self::SetHair { group, changes } => {
+                let mut next = doc.hair.clone();
+                for k in doc.hair.select(group)? {
+                    next.groups[k].apply(changes)?;
+                }
+                doc.hair = next;
+            }
+            Self::GroomHair { group, strokes } => {
+                if strokes.is_empty() || strokes.len() > 200 {
+                    return Err(Error::Invalid("a groom edit takes 1 to 200 strokes".into()));
+                }
+                let groups = doc.hair.select(group)?;
+                eval.update(model, doc);
+                let field = Field::new(model, &eval.posed);
+                let ground = Ground { model, posed: &eval.posed, field: &field };
+                strokes.iter().try_for_each(|s| edit::scripted(&ground, &mut doc.hair, &groups, s))?;
+            }
+            Self::SettleHair { group, settle } => {
+                let groups = doc.hair.select(group)?;
+                eval.update(model, doc);
+                let field = Field::new(model, &eval.posed);
+                edit::settle(&Ground { model, posed: &eval.posed, field: &field }, &mut doc.hair, &groups, settle)?;
+            }
+            Self::ResetHair { group } => {
+                for k in doc.hair.select(group)? {
+                    edit::regrow(model, &mut doc.hair.groups[k])?;
+                }
+            }
         }
         Ok(())
     }
@@ -259,13 +345,14 @@ pub fn new_document(model: &Model, preset: &str, configuration: Configuration) -
         expression: Expression::default(),
         sculpt: Sculpt::empty(model.vertex_count()),
         appearance: p.appearance.clone(),
+        hair: Groom { groups: p.hair.groups(model)? },
     })
 }
 
-fn check_name(name: &str) -> Result<String> {
+pub(crate) fn check_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
-        return Err(Error::Invalid(format!("a character name takes 1 to {MAX_NAME} printable characters")));
+        return Err(Error::Invalid(format!("a name takes 1 to {MAX_NAME} printable characters")));
     }
     Ok(name.to_owned())
 }

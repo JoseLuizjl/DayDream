@@ -2,7 +2,7 @@ import { api } from "../backend/api";
 import { send } from "../state/editor";
 import { useStore, type Tool } from "../state/store";
 
-const HELP: Record<Tool, string> = {
+const HELP: Partial<Record<Tool, string>> = {
   orbit: "Drag to orbit, middle-drag to pan, wheel to zoom",
   rig: "Drag a handle; right-drag to orbit",
   grab: "Drag on the face; Ctrl wheel changes the radius, right-drag orbits",
@@ -20,7 +20,7 @@ export function StatusBar() {
   const low = useStore((s) => s.preferences.quality === "low");
   return (
     <footer className="statusbar">
-      <span>{HELP[tool]}</span>
+      <span>{HELP[tool] ?? "Drag over the hair; Shift reverses the brush, Ctrl wheel changes the radius, right-drag orbits"}</span>
       <span className="spring" />
       {editing && (
         <span className="agent-editing" role="status">

@@ -14,9 +14,9 @@ import numpy as np
 from PIL import Image
 
 import gnm
-import hair
 import handles
 import parameters
+import scalp
 import strands
 import textures
 import topology
@@ -67,10 +67,8 @@ def ring_ladder(ring: list[int], x: np.ndarray, z: np.ndarray) -> list[list[int]
 
 def main() -> None:
     args = argparse.ArgumentParser()
-    args.add_argument("--only", choices=["model", "textures", "hair"], default=None)
-    args.add_argument("--style", choices=list(hair.STYLES), default=None, help="with --only hair, build a single hairstyle")
-    options = args.parse_args()
-    only = options.only
+    args.add_argument("--only", choices=["model", "textures"], default=None)
+    only = args.parse_args().only
     t0 = time.time()
     step = lambda text: print(f"[{time.time() - t0:6.1f}s] {text}", flush=True)
 
@@ -138,22 +136,6 @@ def main() -> None:
                 save(f"{name}_{key}", img[::-1])
         save("pores", textures.pore_tile())
         save("iris", textures.iris_map())
-    if only in (None, "hair"):
-        step("hair")
-        scalp = hair.Head(p, skin_tris, ears)
-        for name in [options.style] if options.style else hair.STYLES:
-            s = hair.STYLES[name](scalp)
-            pack = Pack({"id": s.id, "label": s.label, "strands": len(s.points), "points": s.points.shape[1]})
-            lo, hi = s.points.min((0, 1)), s.points.max((0, 1))
-            pack.meta["min"], pack.meta["max"] = lo.tolist(), hi.tolist()
-            pack.put("points", np.round((s.points - lo) / (hi - lo) * 65535), "u2")
-            pack.put("occlusion", np.round(s.occlusion * 255), "u1")
-            pack.put("width", s.width, "f4")
-            pack.put("control", s.controls, "u1")
-            pack.put("weight", np.round(s.weights * 255), "u1")
-            pack.put("control_vertex", scalp.control_vertices, "u2")
-            pack.write(OUT / "hair" / f"{s.id}.dda")
-            step(s.label)
     step("done")
 
 
@@ -269,7 +251,7 @@ def write_model(head, topo, tris, uvs, part, groups, params, rig, sets, eyes, ea
     for i, k in enumerate(region_names):
         region[groups[k] & (region == 255)] = i
     pack.put("region", region, "u1")
-    pack.put("scalp", np.round(hair.scalp_density(p, ears) * groups["skin_exterior"] * 255), "u1")
+    pack.put("scalp", np.round(scalp.scalp_density(p, ears) * groups["skin_exterior"] * 255), "u1")
     enamel = groups["teeth"].astype(float)
     depth = smoothstep(0.072, 0.116, p[:, 2])
     pack.put("mouth_tint", np.round(np.stack([enamel, depth], 1) * 255), "u1")

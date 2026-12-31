@@ -2,11 +2,12 @@ import { Hand, Palette, ScanFace, SlidersHorizontal, Smile, Waves } from "lucide
 import { useRef, type PointerEvent, type ReactNode } from "react";
 import { CharacterPanel } from "../panels/CharacterPanel";
 import { ExpressionPanel } from "../panels/ExpressionPanel";
-import { HairPanel, SkinPanel } from "../panels/LookPanels";
+import { HairPanel } from "../panels/hair/HairPanel";
+import { SkinPanel } from "../panels/LookPanels";
 import { ScenePanel } from "../panels/ScenePanel";
 import { SculptPanel } from "../panels/SculptPanel";
 import { ShapePanel } from "../panels/ShapePanel";
-import { prefer, set, useStore, type Panel } from "../state/store";
+import { prefer, showPanel, useStore, type Panel } from "../state/store";
 
 const PANELS: { id: Panel; label: string; icon: ReactNode; body: () => ReactNode }[] = [
   { id: "character", label: "Character", icon: <ScanFace size={18} />, body: CharacterPanel },
@@ -57,7 +58,7 @@ export function LeftPanel() {
     <>
       <nav className="rail" aria-label="Editing panels">
         {PANELS.map((p) => (
-          <button key={p.id} type="button" className="icon-button" aria-pressed={p.id === panel} aria-label={p.label} title={p.label} onClick={() => set({ panel: p.id })}>
+          <button key={p.id} type="button" className="icon-button" aria-pressed={p.id === panel} aria-label={p.label} title={p.label} onClick={() => showPanel(p.id)}>
             {p.icon}
           </button>
         ))}

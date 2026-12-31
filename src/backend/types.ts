@@ -23,10 +23,21 @@ export interface Lighting {
   exposure: number;
 }
 
+export type Motion = "still" | "turn" | "nod" | "tilt" | "shake" | "walk";
+
+/** Hair motion preview. */
+export interface HairView {
+  simulate: boolean;
+  motion: Motion;
+  wind: number;
+  wind_direction: number;
+}
+
 export interface View {
   camera: Camera;
   lighting: Lighting;
   shading: Shading;
+  hair: HairView;
 }
 
 export interface ViewPatch extends Partial<Camera> {
@@ -37,6 +48,10 @@ export interface ViewPatch extends Partial<Camera> {
   light_rotation?: number;
   exposure?: number;
   shading?: Shading;
+  simulate_hair?: boolean;
+  motion?: Motion;
+  wind?: number;
+  wind_direction?: number;
 }
 
 export interface Appearance {
@@ -51,13 +66,57 @@ export interface Appearance {
   eye_color: string;
   pupil_size: number;
   sclera_redness: number;
-  hair_style: string;
-  hair_melanin: number;
-  hair_redness: number;
-  hair_gray: number;
-  brow_style: string;
-  brow_density: number;
-  lash_length: number;
+}
+
+export type HairArea = "scalp" | "brows" | "lashes" | "mustache" | "beard" | "sideburns" | "face" | "body" | "pelt";
+export type Attach = "skin" | "guides" | "tie";
+export type Weave = "none" | "twist" | "braid" | "loc";
+export type HairSettings = "shape" | "material" | "physics";
+
+/** One set of hairs with its own settings. Setting names come from the catalog. */
+export interface HairGroup {
+  id: string;
+  name: string;
+  area: HairArea;
+  style: string;
+  visible: boolean;
+  seed: number;
+  attach: Attach;
+  direct: boolean;
+  weave: Weave;
+  simulate: boolean;
+  shape: Record<string, number>;
+  material: Record<string, number>;
+  physics: Record<string, number>;
+}
+
+export interface HairPatch {
+  name?: string;
+  visible?: boolean;
+  seed?: number;
+  weave?: Weave;
+  simulate?: boolean;
+  shape?: Record<string, number>;
+  material?: Record<string, number>;
+  physics?: Record<string, number>;
+}
+
+/** What the viewport needs beyond the settings, in the order of the groups. */
+export interface HairLook {
+  /** Changes when the strands have to be fetched again. */
+  key: string;
+  absorption: Vec3;
+  color: Vec3;
+}
+
+export type GroomTool = "comb" | "grow" | "cut" | "lift" | "smooth" | "part" | "clump" | "curl" | "frizz" | "density";
+
+export interface GroomBrush {
+  tool: GroomTool;
+  radius: number;
+  strength: number;
+  invert: boolean;
+  symmetric: boolean;
 }
 
 export interface Document {
@@ -72,6 +131,7 @@ export interface Document {
   expression: { weights: Record<string, number>; gaze: [number, number] };
   sculpt: { enabled: boolean; strength: number };
   appearance: Appearance;
+  hair: HairGroup[];
 }
 
 export interface Status {
@@ -90,8 +150,8 @@ export interface Snapshot {
   document: Document;
   view: View;
   weights: number[];
-  hairColor: Vec3;
   iris: [Vec3, Vec3];
+  hair: HairLook[];
   history: { label: string; origin: Origin }[];
 }
 
@@ -128,8 +188,16 @@ export interface Catalog {
   appearance: {
     ranges: Record<string, [number, number]>;
     eyeColors: string[];
-    hairStyles: string[];
-    browStyles: string[];
+  };
+  hair: {
+    styles: (Named & { area: HairArea })[];
+    areas: HairArea[];
+    /** Minimum, maximum and default of every setting. */
+    shape: Record<string, [number, number, number]>;
+    material: Record<string, [number, number, number]>;
+    physics: Record<string, [number, number, number]>;
+    brushRadius: { min: number; max: number };
+    maxWind: number;
   };
 }
 
@@ -170,7 +238,13 @@ export type Command =
   | { type: "reset_expression" }
   | { type: "set_sculpt_layer"; enabled?: boolean; strength?: number }
   | { type: "clear_sculpt"; region?: string }
-  | { type: "set_appearance"; changes: Partial<Appearance> };
+  | { type: "set_appearance"; changes: Partial<Appearance> }
+  | { type: "set_hairstyle"; style: string }
+  | { type: "add_hair"; style: string }
+  | { type: "remove_hair"; group: string }
+  | { type: "set_hair"; group: string; changes: HairPatch }
+  | { type: "settle_hair"; group: string; seconds?: number; lean?: Vec3; wind?: number; wind_direction?: number }
+  | { type: "reset_hair"; group: string };
 
 export interface AgentStatus {
   enabled: boolean;
@@ -192,4 +266,5 @@ export interface CaptureRequest {
   width: number;
   height: number;
   rig: boolean;
+  film: boolean;
 }

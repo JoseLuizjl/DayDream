@@ -1,5 +1,5 @@
-//! The editable character. Identity, expression and sculpt are independent
-//! layers: changing one never rewrites another.
+//! The editable character. Identity, expression, sculpt and hair are
+//! independent layers: changing one never rewrites another.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::appearance::Appearance;
+use crate::groom::Groom;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -84,4 +85,6 @@ pub struct Document {
     pub expression: Expression,
     pub sculpt: Sculpt,
     pub appearance: Appearance,
+    #[serde(default)]
+    pub hair: Groom,
 }

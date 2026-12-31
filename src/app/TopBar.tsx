@@ -64,8 +64,10 @@ export function TopBar() {
     { label: "Posable, no hair", run: () => void exportGlb(true, false, 2048) },
     { label: "Current pose only", run: () => void exportGlb(false, true, 2048) },
     { heading: "Image" },
-    { label: "PNG, 1920 × 1080", run: () => void saveImage(1920, 1080) },
-    { label: "PNG, 2048 × 2048", run: () => void saveImage(2048, 2048) },
+    { label: "PNG, 1920 × 1080", run: () => void saveImage(1920, 1080, false) },
+    { label: "PNG, 2048 × 2048", run: () => void saveImage(2048, 2048, false) },
+    { label: "Film quality, 1920 × 1080", run: () => void saveImage(1920, 1080, true) },
+    { label: "Film quality, 3840 × 2160", run: () => void saveImage(3840, 2160, true) },
   ];
   return (
     <header className="topbar">

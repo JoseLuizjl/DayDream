@@ -1,4 +1,4 @@
-//! Skin, eye and hair settings, and the tissue color model behind them.
+//! Skin and eye settings, and the tissue color model behind them.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,20 +78,6 @@ appearance! {
     pupil_size: num (0.0, 1.0) = 0.4,
     /// Visible vessels in the white of the eye.
     sclera_redness: num (0.0, 1.0) = 0.25,
-    /// Hairstyle preset, or "none".
-    hair_style: name (|m: &Model| hair_styles(m)) = "none",
-    /// Hair darkness, from platinum (0) to black (1).
-    hair_melanin: num (0.0, 1.0) = 0.8,
-    /// Red pigment in the hair.
-    hair_redness: num (0.0, 1.0) = 0.25,
-    /// Share of gray hairs.
-    hair_gray: num (0.0, 1.0) = 0.0,
-    /// Eyebrow preset, or "none".
-    brow_style: name (|m: &Model| strand_styles(m, "brows")) = "natural",
-    /// Share of eyebrow hairs that are kept.
-    brow_density: num (0.0, 1.0) = 0.9,
-    /// Eyelash length multiplier.
-    lash_length: num (0.0, 1.6) = 1.0,
 }
 
 /// Iris colors as linear RGB for the outer and inner stroma.
@@ -107,16 +93,6 @@ pub const EYE_COLORS: [(&str, [f32; 3], [f32; 3]); 7] = [
 
 pub fn eye_colors() -> Vec<String> {
     EYE_COLORS.iter().map(|c| c.0.to_owned()).collect()
-}
-
-pub fn hair_styles(model: &Model) -> Vec<String> {
-    std::iter::once("none".to_owned()).chain(model.hairstyles.iter().map(|h| h.id.clone())).collect()
-}
-
-pub fn strand_styles(model: &Model, kind: &str) -> Vec<String> {
-    let ids = model.strands.iter().filter(|s| s.info.kind == kind);
-    let ids = ids.map(|s| s.info.id.trim_start_matches("brow_").to_owned());
-    std::iter::once("none".to_owned()).chain(ids).collect()
 }
 
 /// Per-texel tissue values read from the baked maps, all in 0..1.
@@ -148,15 +124,6 @@ impl Appearance {
     /// Surface roughness from the baked gloss value.
     pub fn skin_roughness(&self, gloss: f32) -> f32 {
         (0.74 - gloss * (0.30 + 0.75 * self.skin_gloss)).clamp(0.22, 0.9)
-    }
-
-    /// Linear RGB hair color from its two pigments.
-    pub fn hair_color(&self) -> [f32; 3] {
-        let dark = self.hair_melanin * self.hair_melanin * 7.5;
-        let red = self.hair_redness * 1.6 * (1.0 - 0.45 * self.hair_melanin);
-        std::array::from_fn(|i| {
-            [0.72, 0.62, 0.46][i] * (-(dark * [0.42, 0.70, 1.15][i] + red * [0.15, 0.95, 1.75][i])).exp()
-        })
     }
 
     pub fn iris_color(&self) -> ([f32; 3], [f32; 3]) {
