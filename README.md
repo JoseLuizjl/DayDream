@@ -10,12 +10,15 @@ You start from one of twelve adult faces, or a blend of two, and change it by dr
 - Sculpting: grab, pinch, inflate, smooth and restore, with radius, strength, falloff and symmetry. Displacement is limited per facial region.
 - Rig handles on brows, lids, cheeks, nose, mouth, jaw and chin. They reshape the face or pose an expression.
 - Expression: 68 blendshapes, presets, gaze.
-- Skin, eyes, brows, lashes and seven hairstyles.
+- Skin and eyes.
+- Hair and fur: strand-based hairstyles, braids, locs, brows, lashes, beards, body hair and fur, each with its own shape, color and physics.
+- Grooming brushes: comb, grow, cut, lift, smooth, part, clump, curl, frizz and thicken.
+- Hair motion with collision and wind, as a preview or to settle hair into place.
 - Head, head and neck, or head and shoulders, with the same customizations.
 - Realistic, clay and wireframe shading; six lighting setups.
-- Undo, automatic recovery, project files, PNG capture, GLB export with morph targets.
+- Undo, automatic recovery, project files, PNG capture up to film quality, GLB export with morph targets.
 
-Bodies, clothing, animation and hair grooming are out of scope for now.
+Bodies, clothing and animation are out of scope for now.
 
 ## Building
 
@@ -48,6 +51,8 @@ pnpm test
 | Ctrl + wheel, `[` and `]` | Brush radius |
 | `V`, `R` | View, rig handles |
 | `G`, `P`, `I`, `S`, `E` | Grab, pinch, inflate, smooth, restore |
+| In the Hair panel: `C`, `G`, `X`, `L`, `S`, `P`, `K`, `U`, `Z`, `D` | Comb, grow, cut, lift, smooth, part, clump, curl, frizz, thicken |
+| Shift while grooming | Reverse the brush |
 | `1` to `6` | Front, three-quarter left, left, three-quarter right, right, back |
 | `F`, `A` | Focus on the face, show everything |
 
@@ -56,6 +61,7 @@ Number fields work as sliders: drag to change, click to type, hold Shift for fin
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Hair and fur](docs/hair.md)
 - [Agent access over MCP](docs/mcp.md)
 - [Assets and their licenses](docs/assets.md)
 

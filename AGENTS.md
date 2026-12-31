@@ -7,7 +7,7 @@ Tauri 2 desktop editor for 3D human heads. `docs/architecture.md` explains the s
 - Run: `pnpm tauri dev`
 - Rust: `cargo test --workspace`, `cargo clippy --workspace --all-targets`
 - Frontend: `pnpm typecheck`, `pnpm lint`, `pnpm test`
-- Assets: `python build.py --only model|textures|hair` in `tools/assets`
+- Assets: `python build.py --only model|textures` in `tools/assets`
 
 ## Conventions
 
@@ -20,6 +20,7 @@ Tauri 2 desktop editor for 3D human heads. `docs/architecture.md` explains the s
 ## Pitfalls
 
 - The eyelid clearance rule is implemented in `evaluate.rs`, `follower.ts` and `shaders/deform.ts`. A change to one needs the others.
+- `place` in `groom/carry.rs` and `poseFragment` in `shaders/hair.ts` move strands the same way. Change them together.
 - `gl_VertexID` addresses the morph textures, so render vertex order in `head.dda` must match them.
 - TypeScript stays on 6.0 until typescript-eslint supports 7.
 - Third-party meshes and textures need a license entry in `assets/NOTICE` and `docs/assets.md` before they are added.
