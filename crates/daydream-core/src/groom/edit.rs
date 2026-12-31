@@ -185,7 +185,7 @@ pub fn settle(ground: &Ground, groom: &mut Groom, groups: &[usize], s: &Settle) 
         let mut sim = Sim::new(group, guides.per, rest, ground.field);
         sim.release();
         for _ in 0..(s.seconds * 60.0) as usize {
-            sim.step(1.0 / 60.0, &place, air, ground.field);
+            sim.step(1.0 / 60.0, &place, air, ground.field, false);
         }
         keep(ground, group, sim.points());
     }

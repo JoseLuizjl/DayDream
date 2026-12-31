@@ -97,8 +97,7 @@ pub fn frames(line: &[Vec3], first: Mat3) -> Vec<Quat> {
 pub fn turns(model: &Model, guides: &Guides, current: &[Vec3], posed: &[Vec3], attach: Attach) -> Vec<Quat> {
     let per = guides.per;
     (0..guides.count())
-        .into_par_iter()
-        .flat_map_iter(|k| {
+        .flat_map(|k| {
             let (was, now) = (guides.guide(k), &current[k * per..(k + 1) * per]);
             let first = first_frame(was[1] - was[0]);
             let turn = if attach == Attach::Tie { Quat::IDENTITY } else { root_turn(model, guides, posed, k) };

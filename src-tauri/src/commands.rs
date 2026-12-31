@@ -52,13 +52,7 @@ pub fn hair_bundle(app: Shared, id: String, draft: bool) -> Packet {
 pub fn hair_frame(app: Shared, dt: f32) -> Response {
     let mut live = lock(&app.hair);
     let next = app.lock().hair_input(live.revision());
-    if let Some(next) = next {
-        live.update(next);
-    }
-    if dt > 0.0 {
-        live.step(dt);
-    }
-    Response::new(live.packet())
+    Response::new(live.frame(next, dt))
 }
 
 /// Make the hair as it hangs in the motion preview the groomed shape.

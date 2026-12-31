@@ -1,6 +1,7 @@
 //! Current guide positions for the viewport, simulated or still.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use glam::Vec3;
 use serde_json::{Value, json};
@@ -31,16 +32,54 @@ struct Body {
     sim: Option<Sim>,
 }
 
+/// Decides whether a step runs on one thread or on all of them, by what took
+/// less time lately. While other programs keep the processor busy, waiting for
+/// more threads to wake up takes longer than the work itself.
+#[derive(Default)]
+struct Pace {
+    shared: f32,
+    alone: f32,
+    steps: u32,
+}
+
+impl Pace {
+    /// Steps between two tries of the slower way.
+    const RETRY: u32 = 240;
+
+    fn alone(&self) -> bool {
+        (self.alone <= self.shared) != self.steps.is_multiple_of(Self::RETRY)
+    }
+
+    fn note(&mut self, alone: bool, seconds: f32) {
+        let known = if alone { &mut self.alone } else { &mut self.shared };
+        *known = if *known == 0.0 { seconds } else { *known + (seconds - *known) * 0.3 };
+        self.steps += 1;
+    }
+}
+
 #[derive(Default)]
 pub struct Live {
     input: Option<Input>,
     field: Option<Field>,
     bodies: Vec<Body>,
+    pace: Pace,
 }
 
 impl Live {
     pub fn revision(&self) -> Option<u64> {
         self.input.as_ref().map(|i| i.revision)
+    }
+
+    /// Take over `next` if there is one, advance by `dt` and describe the
+    /// result for the viewport.
+    pub fn frame(&mut self, next: Option<Input>, dt: f32) -> Vec<u8> {
+        if let Some(next) = next {
+            self.update(next);
+        }
+        if dt > 0.0 {
+            self.step(dt);
+        }
+        self.packet()
     }
 
     /// Take over a new state, keeping hair in motion where possible.
@@ -83,9 +122,11 @@ impl Live {
             return;
         };
         let (motion, air) = (input.view.motion, Air { speed: input.view.wind, direction: input.view.wind_direction });
+        let (alone, begun) = (self.pace.alone(), Instant::now());
         for sim in self.bodies.iter_mut().filter_map(|b| b.sim.as_mut()) {
-            sim.step(dt, &|t| motion.at(t), air, field);
+            sim.step(dt, &|t| motion.at(t), air, field, alone);
         }
+        self.pace.note(alone, begun.elapsed().as_secs_f32());
     }
 
     /// Whether another frame would look different.
@@ -127,5 +168,25 @@ impl Live {
         }
         out.put("pose", "f32", texels.iter().flatten().map(|v| v.to_le_bytes()));
         out.finish(json!({ "revision": self.revision(), "moving": self.moving(), "placement": placement.matrix(), "groups": groups }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_run_the_faster_way() {
+        for (shared, alone) in [(0.2, 0.01), (0.004, 0.01)] {
+            let mut pace = Pace::default();
+            let mut ran = [0; 2];
+            for _ in 0..Pace::RETRY * 2 {
+                let one = pace.alone();
+                ran[one as usize] += 1;
+                pace.note(one, if one { alone } else { shared });
+            }
+            let slower = ran[(shared < alone) as usize];
+            assert!((1..=3).contains(&slower), "the slower way ran {slower} times");
+        }
     }
 }

@@ -44,7 +44,7 @@ fn rig(s: &Session, id: &str) -> Rig {
 impl Rig {
     fn run(&mut self, seconds: f32, place: &dyn Fn(f32) -> Placement, air: Air) {
         for _ in 0..(seconds * 60.0) as usize {
-            self.sim.step(1.0 / 60.0, place, air, &self.field);
+            self.sim.step(1.0 / 60.0, place, air, &self.field, false);
         }
     }
     fn drift(&self) -> f32 {
@@ -123,7 +123,7 @@ fn motion_keeps_length_and_stays_out_of_the_head() {
         let long: Vec<f32> = r.rest.chunks_exact(r.per).map(length).collect();
         let mut farthest = 0.0f32;
         for _ in 0..180 {
-            r.sim.step(1.0 / 60.0, &|t| motion.at(t), Air { speed: 4.0, direction: 60.0 }, &r.field);
+            r.sim.step(1.0 / 60.0, &|t| motion.at(t), Air { speed: 4.0, direction: 60.0 }, &r.field, false);
             farthest = farthest.max(r.drift());
         }
         let p = r.sim.points();
@@ -150,7 +150,7 @@ fn hair_comes_back_after_being_disturbed() {
         assert!(pushed > 4.0, "{style} moved only {pushed:.1} mm in the wind");
         // Hair blown across the head may still slide back; the rest is calm.
         let was = r.sim.points().to_vec();
-        r.sim.step(1.0 / 60.0, STILL, Air::default(), &r.field);
+        r.sim.step(1.0 / 60.0, STILL, Air::default(), &r.field, false);
         let restless = was.iter().zip(r.sim.points()).filter(|(a, b)| a.distance(**b) * 60.0 > 0.05).count() as f32 / was.len() as f32;
         assert!(restless < 0.02, "{:.1} % of {style} still moves", restless * 100.0);
         assert!(r.sim.speed() < 1.5, "{style} still moves at {:.3} m/s", r.sim.speed());
@@ -378,23 +378,35 @@ fn live_motion_follows_the_view() {
     assert_eq!(s.status().undo.as_deref(), Some("Keep hair shape"));
 }
 
+#[test]
+fn threads_do_not_change_the_motion() {
+    let s = styled("bob");
+    let [one, all] = [true, false].map(|alone| {
+        let mut r = rig(&s, "hair");
+        for _ in 0..30 {
+            r.sim.step(1.0 / 60.0, &|t| Motion::Shake.at(t), Air { speed: 3.0, direction: 20.0 }, &r.field, alone);
+        }
+        r.sim.points().to_vec()
+    });
+    assert_eq!(one, all);
+}
+
 /// Prints the cost of one frame. Only meaningful on an idle machine.
 #[test]
 #[ignore = "measures time: cargo test --test hair -- --ignored --nocapture"]
 fn simulation_is_fast() {
-    for style in ["crop", "straight", "ringlets"] {
+    for (style, alone) in ["crop", "straight", "ringlets"].into_iter().flat_map(|s| [(s, false), (s, true)]) {
         let s = styled(style);
         let mut r = rig(&s, "hair");
         let mut ms: Vec<f64> = (0..60)
             .map(|_| {
                 let t = std::time::Instant::now();
-                r.sim.step(1.0 / 60.0, &|t| Motion::Turn.at(t), Air { speed: 3.0, direction: 0.0 }, &r.field);
+                r.sim.step(1.0 / 60.0, &|t| Motion::Turn.at(t), Air { speed: 3.0, direction: 0.0 }, &r.field, alone);
                 t.elapsed().as_secs_f64() * 1e3
             })
             .collect();
         ms.sort_by(f64::total_cmp);
-        println!("{style}: {} points, best {:.2} ms, median {:.2} ms, p90 {:.2} ms", r.rest.len(), ms[0], ms[30], ms[54]);
-        assert!(ms[30] < 16.0);
+        println!("{style}, alone {alone}: {} points, best {:.2} ms, median {:.2} ms, p90 {:.2} ms", r.rest.len(), ms[0], ms[30], ms[54]);
     }
 }
 

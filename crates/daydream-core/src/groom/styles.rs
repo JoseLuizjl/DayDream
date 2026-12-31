@@ -934,6 +934,7 @@ fn sideburns(m: &Model) -> Vec<Group> {
     vec![facial(m, "sideburns", "Sideburns", Area::Sideburns, 90, 6, Attach::Skin, |_| 0.009, whiskers())]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn down(m: &Model, id: &str, name: &str, area: Area, count: usize, long: f32, lift: f32, shape: Shape) -> Group {
     let r = roots(m, area, count, 60);
     let g = grow(

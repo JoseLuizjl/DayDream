@@ -142,7 +142,7 @@ pub enum Command {
     /// Change settings of one group, of an area, or of "all".
     SetHair {
         group: String,
-        changes: GroupPatch,
+        changes: Box<GroupPatch>,
     },
     /// Comb, cut, grow and shape hair with brush strokes.
     GroomHair {
@@ -202,7 +202,7 @@ impl Command {
             Self::RemoveHair { .. } => "Remove hair".into(),
             Self::SetHair { changes, .. } => changes.label(),
             Self::GroomHair { strokes, .. } => match strokes.first() {
-                Some(s) => format!("{:?} hair", s.brush.tool),
+                Some(s) => s.brush.tool.label(),
                 None => "Groom hair".into(),
             },
             Self::SettleHair { .. } => "Settle hair".into(),

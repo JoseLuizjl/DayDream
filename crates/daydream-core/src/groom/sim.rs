@@ -226,13 +226,16 @@ impl Sim {
         }
     }
 
-    /// Advance by `dt` seconds while `place` moves the head over time.
-    pub fn step(&mut self, dt: f32, place: &dyn Fn(f32) -> Placement, air: Air, field: &Field) {
+    /// Advance by `dt` seconds while `place` moves the head over time. With
+    /// `alone`, everything runs on the calling thread.
+    pub fn step(&mut self, dt: f32, place: &dyn Fn(f32) -> Placement, air: Air, field: &Field, alone: bool) {
+        // Parts that cannot be split never leave the thread.
+        let part = |points: usize| if alone { usize::MAX } else { points };
         let dt = dt.clamp(1e-3, 1.0 / 20.0);
         let h = dt / SUBSTEPS as f32;
         let grid = Grid::new(&self.p, &self.v);
-        self.crowding(&grid, dt);
-        let breeze = self.breeze(&grid, air);
+        self.crowding(&grid, dt, part(256));
+        let breeze = self.breeze(&grid, air, part(256));
         let weight = GRAVITY * self.weight;
         let carried = if self.balanced { Vec3::NEG_Y } else { Vec3::ZERO };
         let beats: [Beat; SUBSTEPS] = std::array::from_fn(|_| {
@@ -254,7 +257,7 @@ impl Sim {
         let (rest, link, first) = (&self.rest, &self.link, &self.first);
         // Guides only meet through the grid, so each one runs all substeps on
         // its own.
-        self.p.par_chunks_exact_mut(per).zip(self.v.par_chunks_exact_mut(per)).enumerate().with_min_len(8).for_each(|(k, (p, v))| {
+        self.p.par_chunks_exact_mut(per).zip(self.v.par_chunks_exact_mut(per)).enumerate().with_min_len(part(8)).for_each(|(k, (p, v))| {
             let span = k * per..(k + 1) * per;
             let wind = breeze.get(span.clone()).unwrap_or_default();
             advance(p, v, &Chain { rest: &rest[span.clone()], link: &link[span], first: first[k], wind }, &scene);
@@ -263,7 +266,7 @@ impl Sim {
 
     /// Wind at every point in world space, and how much of it gets through
     /// the hair upwind.
-    fn breeze(&self, grid: &Grid, air: Air) -> Vec<(Vec3, f32)> {
+    fn breeze(&self, grid: &Grid, air: Air, part: usize) -> Vec<(Vec3, f32)> {
         if air.speed == 0.0 || self.physics.wind == 0.0 {
             return Vec::new();
         }
@@ -273,18 +276,18 @@ impl Sim {
             let ahead = grid.mass(*p - back * wind.normalize_or_zero() * (1.6 * CELL));
             (wind, 1.5 * self.physics.wind / (1.0 + 0.10 * ahead))
         };
-        self.p.par_iter().with_min_len(256).map(gust).collect()
+        self.p.par_iter().with_min_len(part).map(gust).collect()
     }
 
     /// Friction and pressure between strands, averaged per cell.
-    fn crowding(&mut self, grid: &Grid, dt: f32) {
+    fn crowding(&mut self, grid: &Grid, dt: f32, part: usize) {
         let (rub, push) = (self.physics.friction, self.physics.body);
         if rub == 0.0 && push == 0.0 {
             return;
         }
         let blend = 1.0 - (-dt * 9.0 * rub).exp();
         let per = self.per;
-        self.v.par_iter_mut().zip(&self.p).zip(&self.crowd).enumerate().with_min_len(256).for_each(|(i, ((v, p), rest))| {
+        self.v.par_iter_mut().zip(&self.p).zip(&self.crowd).enumerate().with_min_len(part).for_each(|(i, ((v, p), rest))| {
             if i % per < 2 {
                 return;
             }

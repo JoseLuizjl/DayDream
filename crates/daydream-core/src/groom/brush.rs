@@ -37,6 +37,16 @@ pub enum GroomTool {
     Density,
 }
 
+impl GroomTool {
+    /// Name of a stroke in the history.
+    pub fn label(self) -> String {
+        match self {
+            Self::Density => "Thicken hair".into(),
+            tool => format!("{tool:?} hair"),
+        }
+    }
+}
+
 pub const RADIUS_MM: (f32, f32) = (3.0, 120.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -215,8 +225,8 @@ fn stroke(
 /// Displace points, then restore segment lengths from the root outwards.
 fn push(line: &mut [Vec3], by: impl Fn(usize, Vec3) -> Vec3, field: &Field) {
     let long: Vec<f32> = line.windows(2).map(|w| w[0].distance(w[1])).collect();
-    for i in 1..line.len() {
-        line[i] += by(i, line[i]);
+    for (i, p) in line.iter_mut().enumerate().skip(1) {
+        *p += by(i, *p);
     }
     for i in 1..line.len() {
         let e = (line[i] - line[i - 1]).normalize_or(Vec3::Y);

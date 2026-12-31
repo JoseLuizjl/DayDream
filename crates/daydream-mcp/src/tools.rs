@@ -503,7 +503,7 @@ impl Tools {
         if p.changes == GroupPatch::default() {
             return Ok(refuse("nothing to change; put settings under shape, material or physics"));
         }
-        self.edit(&[Command::SetHair { group: p.group, changes: p.changes }], None)
+        self.edit(&[Command::SetHair { group: p.group, changes: Box::new(p.changes) }], None)
     }
 
     #[tool(

@@ -83,7 +83,7 @@ mod tests {
             let near = Near::new(&points, cell);
             for (k, limit) in (0..200).map(|k| (k, [0.02, 0.1, 2.0][k as usize % 3])) {
                 let p = point(2, k) * 1.2 - 0.1;
-                let accept = |j: usize| j % 3 != 0;
+                let accept = |j: usize| !j.is_multiple_of(3);
                 let full = (0..points.len())
                     .filter(|j| accept(*j) && points[*j].distance(p) <= limit)
                     .min_by(|a, b| points[*a].distance_squared(p).total_cmp(&points[*b].distance_squared(p)));

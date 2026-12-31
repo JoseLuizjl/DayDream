@@ -342,7 +342,7 @@ impl Session {
         let Some(depth) = self.hair_depth(group, ray.origin, direction, brush.radius * 1e-3)? else {
             return Ok(None);
         };
-        self.begin(&format!("{:?} hair", brush.tool), Origin::Interface)?;
+        self.begin(&brush.tool.label(), Origin::Interface)?;
         let field = Field::new(&self.model, &self.eval.posed);
         let last = ray.origin + direction * depth;
         self.gesture = Some(Gesture::Groom { group: group.to_owned(), brush, last, plane: direction, field: Box::new(field) });
